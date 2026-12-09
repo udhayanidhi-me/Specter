@@ -104,7 +104,7 @@ async fn send_boot_notification(tg_bot: &Bot, cfg: &Config) {
             tg_bot,
             cfg.owner_chat_id,
             msg.clone(),
-            Some(ui::main_keyboard()),
+            Some(ui::home_keyboard()),
         )
         .await
         {

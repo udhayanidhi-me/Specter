@@ -41,11 +41,10 @@ pub struct DiskSnapshot {
     pub total_bytes: u64,
 }
 
-/// Summary of a non-loopback network interface.
+/// Summary of an active non-loopback network interface.
 #[derive(Clone, Debug)]
 pub struct NetSnapshot {
     pub name: String,
-    pub is_up: bool,
     pub ips: Vec<String>,
 }
 
@@ -56,6 +55,40 @@ pub struct ProcessSnapshot {
     pub name: String,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
+}
+
+/// Summarized primary hardware temperatures in °C.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyTemps {
+    pub cpu_c: Option<f64>,
+    pub gpu_c: Option<f64>,
+}
+
+/// Extract primary CPU and GPU temperatures from hwmon entries.
+pub fn extract_key_temps(sensors: &[HwmonEntry]) -> KeyTemps {
+    let mut keys = KeyTemps::default();
+    for entry in sensors {
+        let SensorReading::TempC(temp) = entry.reading else {
+            continue;
+        };
+        let chip = entry.chip.as_str();
+        let label = entry.label.as_str();
+
+        if keys.cpu_c.is_none()
+            && (matches!(chip, "k10temp" | "coretemp" | "zenpower" | "cpu_thermal")
+                || label.eq_ignore_ascii_case("Tctl")
+                || label.eq_ignore_ascii_case("Tdie")
+                || label.starts_with("Package"))
+        {
+            keys.cpu_c = Some(temp);
+        } else if keys.gpu_c.is_none()
+            && (matches!(chip, "amdgpu" | "nouveau" | "radeon" | "nvidia")
+                || label.eq_ignore_ascii_case("edge"))
+        {
+            keys.gpu_c = Some(temp);
+        }
+    }
+    keys
 }
 
 /// Complete host telemetry snapshot.
@@ -85,15 +118,6 @@ pub struct SystemSnapshot {
 pub enum ShutdownReason {
     SystemShutdownOrReboot,
     ServiceStoppedOrKilled,
-}
-
-impl ShutdownReason {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::SystemShutdownOrReboot => "System shutdown / reboot in progress",
-            Self::ServiceStoppedOrKilled => "Service stopped or process signaled",
-        }
-    }
 }
 
 /// Collect full host telemetry without blocking the async executor.
@@ -227,11 +251,11 @@ fn collect_disks() -> Vec<DiskSnapshot> {
     let mut out = Vec::new();
     for disk in &disks {
         let mount = disk.mount_point().to_string_lossy().into_owned();
-        if disk.total_space() == 0
-            || mount.starts_with("/boot")
-            || mount.starts_with("/run")
-            || !seen.insert(mount.clone())
-        {
+        let keep_mount = mount == "/"
+            || mount.starts_with("/home")
+            || mount.starts_with("/media")
+            || mount.starts_with("/mnt");
+        if disk.total_space() == 0 || !keep_mount || !seen.insert(mount.clone()) {
             continue;
         }
         let total = disk.total_space();
@@ -257,16 +281,28 @@ fn collect_networks() -> Vec<NetSnapshot> {
         if name_str == "lo" {
             continue;
         }
-        let ips: Vec<String> = data
+        let is_up = matches!(data.operational_state(), InterfaceOperationalState::Up);
+        if !is_up {
+            continue;
+        }
+        // Prefer non-link-local IPv4 addresses for clean status summaries.
+        let mut ips: Vec<String> = data
             .ip_networks()
             .iter()
+            .filter(|ip| ip.addr.is_ipv4())
             .map(|ip| ip.addr.to_string())
             .collect();
-        let is_up = matches!(data.operational_state(), InterfaceOperationalState::Up);
-        if is_up || !ips.is_empty() {
+        if ips.is_empty() {
+            ips = data
+                .ip_networks()
+                .iter()
+                .map(|ip| ip.addr.to_string())
+                .filter(|s| !s.starts_with("fe80:"))
+                .collect();
+        }
+        if !ips.is_empty() {
             out.push(NetSnapshot {
                 name: name_str,
-                is_up,
                 ips,
             });
         }
@@ -462,5 +498,30 @@ mod tests {
         assert_eq!(entries[0].reading, SensorReading::TempC(51.4));
         assert_eq!(entries[1].reading, SensorReading::PowerW(29.0));
         assert_eq!(entries[2].reading, SensorReading::FreqMhz(400.0));
+    }
+
+    #[test]
+    fn extracts_cpu_and_gpu_key_temps() {
+        let sensors = vec![
+            HwmonEntry {
+                chip: "acpitz".to_string(),
+                label: "temp1".to_string(),
+                reading: SensorReading::TempC(16.8),
+            },
+            HwmonEntry {
+                chip: "amdgpu".to_string(),
+                label: "edge".to_string(),
+                reading: SensorReading::TempC(46.0),
+            },
+            HwmonEntry {
+                chip: "k10temp".to_string(),
+                label: "Tctl".to_string(),
+                reading: SensorReading::TempC(57.2),
+            },
+        ];
+
+        let keys = extract_key_temps(&sensors);
+        assert_eq!(keys.cpu_c, Some(57.2));
+        assert_eq!(keys.gpu_c, Some(46.0));
     }
 }

@@ -53,29 +53,42 @@ async fn handle_command(
     cmd: Command,
     cfg: Arc<Config>,
 ) -> ResponseResult<()> {
-    let text = match cmd {
+    let (text, keyboard) = match cmd {
         Command::Start => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_boot_message(&cfg.bot_name, &snap)
+            (
+                ui::render_boot_message(&cfg.bot_name, &snap),
+                ui::home_keyboard(),
+            )
         }
         Command::Status => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_status_message(&cfg.bot_name, &snap)
+            (
+                ui::render_status_message(&cfg.bot_name, &snap),
+                ui::main_keyboard(),
+            )
         }
         Command::Temps => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_temps_message(&cfg.bot_name, &snap)
+            (
+                ui::render_temps_message(&cfg.bot_name, &snap),
+                ui::main_keyboard(),
+            )
         }
         Command::Procs => {
             let snap = telemetry::collect_snapshot_async(true).await;
-            ui::render_procs_message(&cfg.bot_name, &snap)
+            (
+                ui::render_procs_message(&cfg.bot_name, &snap),
+                ui::main_keyboard(),
+            )
         }
-        Command::Help => {
-            ui::render_help_message(&cfg.bot_name, &Command::descriptions().to_string())
-        }
+        Command::Help => (
+            ui::render_help_message(&cfg.bot_name, &Command::descriptions().to_string()),
+            ui::main_keyboard(),
+        ),
     };
 
-    send_html(&bot, msg.chat.id, text, Some(ui::main_keyboard())).await?;
+    send_html(&bot, msg.chat.id, text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -92,22 +105,39 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respon
         return Ok(());
     };
 
-    let text = match action {
+    let (text, keyboard) = match action {
+        ui::UiAction::RefreshHome => {
+            let snap = telemetry::collect_snapshot_async(false).await;
+            (
+                ui::render_boot_message(&cfg.bot_name, &snap),
+                ui::home_keyboard(),
+            )
+        }
         ui::UiAction::Status => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_status_message(&cfg.bot_name, &snap)
+            (
+                ui::render_status_message(&cfg.bot_name, &snap),
+                ui::main_keyboard(),
+            )
         }
         ui::UiAction::Temps => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_temps_message(&cfg.bot_name, &snap)
+            (
+                ui::render_temps_message(&cfg.bot_name, &snap),
+                ui::main_keyboard(),
+            )
         }
         ui::UiAction::Procs => {
             let snap = telemetry::collect_snapshot_async(true).await;
-            ui::render_procs_message(&cfg.bot_name, &snap)
+            (
+                ui::render_procs_message(&cfg.bot_name, &snap),
+                ui::main_keyboard(),
+            )
         }
-        ui::UiAction::Help => {
-            ui::render_help_message(&cfg.bot_name, &Command::descriptions().to_string())
-        }
+        ui::UiAction::Help => (
+            ui::render_help_message(&cfg.bot_name, &Command::descriptions().to_string()),
+            ui::main_keyboard(),
+        ),
     };
 
     bot.answer_callback_query(q.id.clone()).await?;
@@ -117,7 +147,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respon
             .edit_message_text(msg.chat.id, msg.id, text)
             .parse_mode(ParseMode::Html)
             .link_preview_options(disabled_link_preview())
-            .reply_markup(ui::main_keyboard())
+            .reply_markup(keyboard)
             .await;
 
         if let Err(err) = edit_res {
