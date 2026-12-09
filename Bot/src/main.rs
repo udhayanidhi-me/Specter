@@ -1,46 +1,142 @@
-use teloxide::{prelude::*, utils::command::BotCommands};
+mod bot;
+mod config;
+mod telemetry;
+mod ui;
 
-#[derive(BotCommands, Clone)]
-#[command(
-    rename_rule = "lowercase",
-    description = "These commands are supported:"
-)]
-enum Command {
-    #[command(description = "start the bot and display a welcome message.")]
-    Start,
-    #[command(description = "display this help text.")]
-    Help,
-}
+use std::{sync::Arc, time::Duration};
+
+use teloxide::{prelude::*, utils::command::BotCommands};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{bot::Command, config::Config};
 
 #[tokio::main]
 async fn main() {
-    dotenvy::dotenv().ok();
+    let cfg = match Config::from_env() {
+        Ok(cfg) => Arc::new(cfg),
+        Err(err) => {
+            eprintln!("Configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
 
     pretty_env_logger::formatted_builder()
         .filter_level(log::LevelFilter::Info)
         .parse_default_env()
         .init();
-    log::info!("Starting Telegram bot...");
 
-    let bot = Bot::from_env();
+    let started_at = Instant::now();
+    log::info!("Starting {}...", cfg.bot_name);
 
-    Command::repl(bot, answer).await;
+    let tg_bot = Bot::new(cfg.bot_token.clone());
+
+    register_commands_with_retry(&tg_bot).await;
+    send_boot_notification(&tg_bot, &cfg).await;
+
+    let mut dispatcher = Dispatcher::builder(tg_bot.clone(), bot::build_handler())
+        .dependencies(dptree::deps![Arc::clone(&cfg)])
+        .build();
+
+    let shutdown_token = dispatcher.shutdown_token();
+    let signal_bot = tg_bot.clone();
+    let signal_cfg = Arc::clone(&cfg);
+
+    let signal_task = tokio::spawn(async move {
+        let signal_name = wait_for_termination_signal().await;
+        log::info!("Received {signal_name}; sending offline notification...");
+
+        let reason = telemetry::detect_shutdown_reason();
+        let snap = telemetry::collect_shutdown_snapshot().await;
+        let msg = ui::render_shutdown_message(
+            &signal_cfg.bot_name,
+            signal_name,
+            &reason,
+            started_at.elapsed().as_secs(),
+            &snap,
+        );
+
+        match timeout(
+            Duration::from_secs(5),
+            bot::send_html(&signal_bot, signal_cfg.owner_chat_id, msg, None),
+        )
+        .await
+        {
+            Ok(Ok(_)) => log::info!("Offline notification delivered."),
+            Ok(Err(err)) => log::error!("Failed to send offline notification: {err}"),
+            Err(_) => log::error!("Timed out sending offline notification."),
+        }
+
+        match shutdown_token.shutdown() {
+            Ok(fut) => {
+                if timeout(Duration::from_secs(3), fut).await.is_err() {
+                    log::warn!("Dispatcher shutdown timed out; forcing exit.");
+                }
+            }
+            Err(_) => log::warn!("Dispatcher was not running when signal arrived."),
+        }
+    });
+
+    dispatcher.dispatch().await;
+    let _ = timeout(Duration::from_secs(6), signal_task).await;
+    log::info!("{} exited cleanly.", cfg.bot_name);
 }
 
-async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
-    match cmd {
-        Command::Start => {
-            bot.send_message(
-                msg.chat.id,
-                "Hello! I'm alive and ready. Send /help to see available commands.",
-            )
-            .await?;
-        }
-        Command::Help => {
-            bot.send_message(msg.chat.id, Command::descriptions().to_string())
-                .await?;
+async fn register_commands_with_retry(tg_bot: &Bot) {
+    if let Err(err) = tg_bot.set_my_commands(Command::bot_commands()).await {
+        log::warn!("Failed to register Telegram bot commands: {err}");
+    }
+}
+
+async fn send_boot_notification(tg_bot: &Bot, cfg: &Config) {
+    let snap = telemetry::collect_snapshot_async(false).await;
+    let msg = ui::render_boot_message(&cfg.bot_name, &snap);
+
+    for attempt in 1..=cfg.boot_retry_attempts {
+        match bot::send_html(
+            tg_bot,
+            cfg.owner_chat_id,
+            msg.clone(),
+            Some(ui::main_keyboard()),
+        )
+        .await
+        {
+            Ok(_) => {
+                log::info!(
+                    "Boot notification sent to owner chat {}",
+                    cfg.owner_chat_id.0
+                );
+                return;
+            }
+            Err(err) => {
+                let delay = cfg.boot_retry_base_delay_secs * (1_u64 << (attempt - 1).min(4));
+                log::warn!(
+                    "Boot notification attempt {attempt}/{} failed: {err}. Retrying in {delay}s...",
+                    cfg.boot_retry_attempts
+                );
+                if attempt < cfg.boot_retry_attempts {
+                    sleep(Duration::from_secs(delay)).await;
+                }
+            }
         }
     }
 
-    Ok(())
+    log::error!(
+        "Exhausted all {} attempts to send boot notification.",
+        cfg.boot_retry_attempts
+    );
+}
+
+async fn wait_for_termination_signal() -> &'static str {
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
+    let mut sigint = signal(SignalKind::interrupt()).expect("failed to register SIGINT handler");
+    let mut sighup = signal(SignalKind::hangup()).expect("failed to register SIGHUP handler");
+
+    tokio::select! {
+        _ = sigterm.recv() => "SIGTERM",
+        _ = sigint.recv() => "SIGINT",
+        _ = sighup.recv() => "SIGHUP",
+    }
 }
