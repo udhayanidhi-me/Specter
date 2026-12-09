@@ -4,37 +4,86 @@ use crate::telemetry::{
     SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes, format_duration,
 };
 
-/// Callback identifiers used by inline keyboard actions.
-/// Future custom modules can add new variants here cleanly.
+/// Tracks whether a navigation flow started from the automatic boot alert or `/start` hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiAction {
-    RefreshHome,
+pub enum Origin {
+    Boot,
+    Start,
+}
+
+impl Origin {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Boot => "b",
+            Self::Start => "s",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "b" => Some(Self::Boot),
+            "s" => Some(Self::Start),
+            _ => None,
+        }
+    }
+}
+
+/// Logical screens reachable via commands and inline buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Home,
     Status,
     Temps,
     Procs,
     Help,
 }
 
-impl UiAction {
-    pub const fn as_callback_data(self) -> &'static str {
+impl Screen {
+    const fn code(self) -> &'static str {
         match self {
-            Self::RefreshHome => "view:home",
-            Self::Status => "view:status",
-            Self::Temps => "view:temps",
-            Self::Procs => "view:procs",
-            Self::Help => "view:help",
+            Self::Home => "h",
+            Self::Status => "st",
+            Self::Temps => "t",
+            Self::Procs => "p",
+            Self::Help => "hp",
         }
     }
 
-    pub fn from_callback_data(data: &str) -> Option<Self> {
-        match data {
-            "view:home" => Some(Self::RefreshHome),
-            "view:status" => Some(Self::Status),
-            "view:temps" => Some(Self::Temps),
-            "view:procs" => Some(Self::Procs),
-            "view:help" => Some(Self::Help),
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "h" => Some(Self::Home),
+            "st" => Some(Self::Status),
+            "t" => Some(Self::Temps),
+            "p" => Some(Self::Procs),
+            "hp" => Some(Self::Help),
             _ => None,
         }
+    }
+}
+
+/// Callback navigation payload (`nav:<origin>:<screen>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavTarget {
+    pub origin: Origin,
+    pub screen: Screen,
+}
+
+impl NavTarget {
+    pub const fn new(origin: Origin, screen: Screen) -> Self {
+        Self { origin, screen }
+    }
+
+    pub fn to_callback_data(self) -> String {
+        format!("nav:{}:{}", self.origin.code(), self.screen.code())
+    }
+
+    pub fn from_callback_data(data: &str) -> Option<Self> {
+        let rest = data.strip_prefix("nav:")?;
+        let (origin_code, screen_code) = rest.split_once(':')?;
+        Some(Self {
+            origin: Origin::from_code(origin_code)?,
+            screen: Screen::from_code(screen_code)?,
+        })
     }
 }
 
@@ -52,71 +101,113 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
-/// Compact inline keyboard attached to boot greeting and quick status.
-pub fn home_keyboard() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("🔄 Refresh", UiAction::RefreshHome.as_callback_data()),
-        InlineKeyboardButton::callback("🌡️ Temps", UiAction::Temps.as_callback_data()),
-        InlineKeyboardButton::callback("💻 Details", UiAction::Status.as_callback_data()),
-    ]])
+/// Build the inline keyboard appropriate for the current `(origin, screen)`.
+pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
+    let origin = target.origin;
+    match (origin, target.screen) {
+        (Origin::Boot, Screen::Home) => InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback(
+                "🔄 Refresh",
+                NavTarget::new(Origin::Boot, Screen::Home).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "🌡️ Temps",
+                NavTarget::new(Origin::Boot, Screen::Temps).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "💻 Status",
+                NavTarget::new(Origin::Boot, Screen::Status).to_callback_data(),
+            ),
+        ]]),
+        (Origin::Start, Screen::Home) => InlineKeyboardMarkup::new(vec![
+            vec![
+                InlineKeyboardButton::callback(
+                    "💻 Status",
+                    NavTarget::new(Origin::Start, Screen::Status).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
+                    "🌡️ Temps",
+                    NavTarget::new(Origin::Start, Screen::Temps).to_callback_data(),
+                ),
+            ],
+            vec![
+                InlineKeyboardButton::callback(
+                    "📊 Top Procs",
+                    NavTarget::new(Origin::Start, Screen::Procs).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
+                    "ℹ️ Help",
+                    NavTarget::new(Origin::Start, Screen::Help).to_callback_data(),
+                ),
+            ],
+            vec![InlineKeyboardButton::callback(
+                "🔄 Refresh",
+                NavTarget::new(Origin::Start, Screen::Home).to_callback_data(),
+            )],
+        ]),
+        (_, Screen::Status) => InlineKeyboardMarkup::new(vec![
+            vec![
+                InlineKeyboardButton::callback(
+                    "🔄 Refresh",
+                    NavTarget::new(origin, Screen::Status).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
+                    "🌡️ Temps",
+                    NavTarget::new(origin, Screen::Temps).to_callback_data(),
+                ),
+            ],
+            vec![
+                InlineKeyboardButton::callback(
+                    "📊 Top Procs",
+                    NavTarget::new(origin, Screen::Procs).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
+                    "⬅️ Back",
+                    NavTarget::new(origin, Screen::Home).to_callback_data(),
+                ),
+            ],
+        ]),
+        (_, screen @ (Screen::Temps | Screen::Procs | Screen::Help)) => {
+            InlineKeyboardMarkup::new(vec![vec![
+                InlineKeyboardButton::callback(
+                    "🔄 Refresh",
+                    NavTarget::new(origin, screen).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
+                    "⬅️ Back",
+                    NavTarget::new(origin, Screen::Home).to_callback_data(),
+                ),
+            ]])
+        }
+    }
 }
 
-/// Full inline keyboard attached to detailed views.
-pub fn main_keyboard() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![
-        vec![
-            InlineKeyboardButton::callback("🔄 Refresh", UiAction::Status.as_callback_data()),
-            InlineKeyboardButton::callback("🌡️ Temps", UiAction::Temps.as_callback_data()),
-        ],
-        vec![
-            InlineKeyboardButton::callback("📊 Top Procs", UiAction::Procs.as_callback_data()),
-            InlineKeyboardButton::callback("ℹ️ Help", UiAction::Help.as_callback_data()),
-        ],
-    ])
-}
-
-/// Render the clean, concise boot greeting sent when the PC turns on.
+/// Render the automatic boot notification sent when the PC powers on.
 pub fn render_boot_message(bot_name: &str, snap: &SystemSnapshot) -> String {
     let now_str = snap.timestamp.format("%d %b %Y, %I:%M %p").to_string();
-    let mem_pct = percentage(snap.mem_used_bytes, snap.mem_total_bytes);
-    let temps = extract_key_temps(&snap.sensors);
-
-    let mut lines = vec![
-        format!("<b>Time:</b> <code>{}</code>", escape_html(&now_str)),
-        format!(
-            "<b>Uptime:</b> <code>{}</code>",
-            escape_html(&format_duration(snap.uptime_secs))
-        ),
-        format_cpu_line(snap.cpu_usage_percent, temps.cpu_c),
-    ];
-
-    if let Some(gpu_c) = temps.gpu_c {
-        lines.push(format!("<b>GPU:</b> <code>{gpu_c:.1} °C</code>"));
-    }
-
-    lines.push(format!(
-        "<b>RAM:</b> <code>{} / {}</code> (<code>{:.0}%</code>)",
-        escape_html(&format_bytes(snap.mem_used_bytes)),
-        escape_html(&format_bytes(snap.mem_total_bytes)),
-        mem_pct
-    ));
-
-    if let Some(root) = snap.disks.iter().find(|d| d.mount_point == "/") {
-        let disk_pct = percentage(root.used_bytes, root.total_bytes);
-        lines.push(format!(
-            "<b>Disk (/):</b> <code>{} / {}</code> (<code>{:.0}%</code>)",
-            escape_html(&format_bytes(root.used_bytes)),
-            escape_html(&format_bytes(root.total_bytes)),
-            disk_pct
-        ));
-    }
+    let summary = render_summary_block(&now_str, snap);
 
     format!(
         "🟢 <b>{}</b>\n\
         Hi! Your PC was turned on.\n\n\
         <blockquote>{}</blockquote>",
         escape_html(bot_name),
-        lines.join("\n")
+        summary
+    )
+}
+
+/// Render the interactive `/start` hub message (distinct from the boot alert).
+pub fn render_start_message(bot_name: &str, snap: &SystemSnapshot) -> String {
+    let now_str = snap.timestamp.format("%d %b %Y, %I:%M %p").to_string();
+    let summary = render_summary_block(&now_str, snap);
+
+    format!(
+        "🛡️ <b>{}</b>\n\
+        Monitoring <code>{}</code> · Choose an action below.\n\n\
+        <blockquote>{}</blockquote>",
+        escape_html(bot_name),
+        escape_html(&snap.hostname),
+        summary
     )
 }
 
@@ -317,6 +408,43 @@ pub fn render_help_message(bot_name: &str, commands_text: &str) -> String {
     )
 }
 
+fn render_summary_block(now_str: &str, snap: &SystemSnapshot) -> String {
+    let mem_pct = percentage(snap.mem_used_bytes, snap.mem_total_bytes);
+    let temps = extract_key_temps(&snap.sensors);
+
+    let mut lines = vec![
+        format!("<b>Time:</b> <code>{}</code>", escape_html(now_str)),
+        format!(
+            "<b>Uptime:</b> <code>{}</code>",
+            escape_html(&format_duration(snap.uptime_secs))
+        ),
+        format_cpu_line(snap.cpu_usage_percent, temps.cpu_c),
+    ];
+
+    if let Some(gpu_c) = temps.gpu_c {
+        lines.push(format!("<b>GPU:</b> <code>{gpu_c:.1} °C</code>"));
+    }
+
+    lines.push(format!(
+        "<b>RAM:</b> <code>{} / {}</code> (<code>{:.0}%</code>)",
+        escape_html(&format_bytes(snap.mem_used_bytes)),
+        escape_html(&format_bytes(snap.mem_total_bytes)),
+        mem_pct
+    ));
+
+    if let Some(root) = snap.disks.iter().find(|d| d.mount_point == "/") {
+        let disk_pct = percentage(root.used_bytes, root.total_bytes);
+        lines.push(format!(
+            "<b>Disk (/):</b> <code>{} / {}</code> (<code>{:.0}%</code>)",
+            escape_html(&format_bytes(root.used_bytes)),
+            escape_html(&format_bytes(root.total_bytes)),
+            disk_pct
+        ));
+    }
+
+    lines.join("\n")
+}
+
 fn format_cpu_line(usage_pct: f32, cpu_temp: Option<f64>) -> String {
     match cpu_temp {
         Some(c) => format!("<b>CPU:</b> <code>{c:.1} °C</code> (<code>{usage_pct:.1}%</code>)"),
@@ -380,14 +508,8 @@ mod tests {
     use crate::telemetry::HwmonEntry;
     use chrono::Local;
 
-    #[test]
-    fn escapes_html_entities() {
-        assert_eq!(escape_html("a & b <c>"), "a &amp; b &lt;c&gt;");
-    }
-
-    #[test]
-    fn boot_message_is_concise_and_friendly() {
-        let snap = SystemSnapshot {
+    fn sample_snapshot() -> SystemSnapshot {
+        SystemSnapshot {
             timestamp: Local::now(),
             hostname: "archbox".to_string(),
             os_name: "Arch Linux".to_string(),
@@ -416,11 +538,39 @@ mod tests {
                 },
             ],
             top_processes: Vec::new(),
-        };
+        }
+    }
 
-        let rendered = render_boot_message("Specter - ArchWatcher", &snap);
-        assert!(rendered.contains("Your PC was turned on."));
-        assert!(rendered.contains("49.5 °C"));
-        assert!(!rendered.contains("gigabyte_wmi"));
+    #[test]
+    fn escapes_html_entities() {
+        assert_eq!(escape_html("a & b <c>"), "a &amp; b &lt;c&gt;");
+    }
+
+    #[test]
+    fn boot_and_start_messages_are_distinct() {
+        let snap = sample_snapshot();
+        let boot = render_boot_message("Specter - ArchWatcher", &snap);
+        let start = render_start_message("Specter - ArchWatcher", &snap);
+
+        assert!(boot.contains("Your PC was turned on."));
+        assert!(!start.contains("Your PC was turned on."));
+        assert!(start.contains("Monitoring"));
+        assert!(start.contains("archbox"));
+        assert!(!boot.contains("gigabyte_wmi"));
+    }
+
+    #[test]
+    fn nav_target_roundtrips_and_subscreens_include_back_button() {
+        let target = NavTarget::new(Origin::Boot, Screen::Temps);
+        let encoded = target.to_callback_data();
+        assert_eq!(NavTarget::from_callback_data(&encoded), Some(target));
+
+        let kb = keyboard_for(NavTarget::new(Origin::Start, Screen::Status));
+        let has_back = kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .any(|b| b.text.contains("Back"));
+        assert!(has_back);
     }
 }

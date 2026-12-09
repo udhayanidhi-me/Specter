@@ -7,7 +7,11 @@ use teloxide::{
     utils::command::BotCommands,
 };
 
-use crate::{config::Config, telemetry, ui};
+use crate::{
+    config::Config,
+    telemetry,
+    ui::{self, NavTarget, Origin, Screen},
+};
 
 /// Supported slash commands registered with Telegram's command menu.
 /// Add new custom commands here to extend the bot.
@@ -17,7 +21,7 @@ use crate::{config::Config, telemetry, ui};
     description = "Specter - ArchWatcher commands:"
 )]
 pub enum Command {
-    #[command(description = "show greeting and live host overview")]
+    #[command(description = "open the control hub")]
     Start,
     #[command(description = "full system status, storage, network, and temps")]
     Status,
@@ -53,41 +57,16 @@ async fn handle_command(
     cmd: Command,
     cfg: Arc<Config>,
 ) -> ResponseResult<()> {
-    let (text, keyboard) = match cmd {
-        Command::Start => {
-            let snap = telemetry::collect_snapshot_async(false).await;
-            (
-                ui::render_boot_message(&cfg.bot_name, &snap),
-                ui::home_keyboard(),
-            )
-        }
-        Command::Status => {
-            let snap = telemetry::collect_snapshot_async(false).await;
-            (
-                ui::render_status_message(&cfg.bot_name, &snap),
-                ui::main_keyboard(),
-            )
-        }
-        Command::Temps => {
-            let snap = telemetry::collect_snapshot_async(false).await;
-            (
-                ui::render_temps_message(&cfg.bot_name, &snap),
-                ui::main_keyboard(),
-            )
-        }
-        Command::Procs => {
-            let snap = telemetry::collect_snapshot_async(true).await;
-            (
-                ui::render_procs_message(&cfg.bot_name, &snap),
-                ui::main_keyboard(),
-            )
-        }
-        Command::Help => (
-            ui::render_help_message(&cfg.bot_name, &Command::descriptions().to_string()),
-            ui::main_keyboard(),
-        ),
+    let screen = match cmd {
+        Command::Start => Screen::Home,
+        Command::Status => Screen::Status,
+        Command::Temps => Screen::Temps,
+        Command::Procs => Screen::Procs,
+        Command::Help => Screen::Help,
     };
 
+    let target = NavTarget::new(Origin::Start, screen);
+    let (text, keyboard) = render_target(target, &cfg.bot_name).await;
     send_html(&bot, msg.chat.id, text, Some(keyboard)).await?;
     Ok(())
 }
@@ -98,48 +77,14 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respon
         return Ok(());
     };
 
-    let Some(action) = ui::UiAction::from_callback_data(data) else {
+    let Some(target) = NavTarget::from_callback_data(data) else {
         bot.answer_callback_query(q.id)
             .text("Unknown action")
             .await?;
         return Ok(());
     };
 
-    let (text, keyboard) = match action {
-        ui::UiAction::RefreshHome => {
-            let snap = telemetry::collect_snapshot_async(false).await;
-            (
-                ui::render_boot_message(&cfg.bot_name, &snap),
-                ui::home_keyboard(),
-            )
-        }
-        ui::UiAction::Status => {
-            let snap = telemetry::collect_snapshot_async(false).await;
-            (
-                ui::render_status_message(&cfg.bot_name, &snap),
-                ui::main_keyboard(),
-            )
-        }
-        ui::UiAction::Temps => {
-            let snap = telemetry::collect_snapshot_async(false).await;
-            (
-                ui::render_temps_message(&cfg.bot_name, &snap),
-                ui::main_keyboard(),
-            )
-        }
-        ui::UiAction::Procs => {
-            let snap = telemetry::collect_snapshot_async(true).await;
-            (
-                ui::render_procs_message(&cfg.bot_name, &snap),
-                ui::main_keyboard(),
-            )
-        }
-        ui::UiAction::Help => (
-            ui::render_help_message(&cfg.bot_name, &Command::descriptions().to_string()),
-            ui::main_keyboard(),
-        ),
-    };
-
+    let (text, keyboard) = render_target(target, &cfg.bot_name).await;
     bot.answer_callback_query(q.id.clone()).await?;
 
     if let Some(msg) = q.regular_message() {
@@ -160,6 +105,36 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respon
     }
 
     Ok(())
+}
+
+async fn render_target(target: NavTarget, bot_name: &str) -> (String, InlineKeyboardMarkup) {
+    let text = match (target.origin, target.screen) {
+        (Origin::Boot, Screen::Home) => {
+            let snap = telemetry::collect_snapshot_async(false).await;
+            ui::render_boot_message(bot_name, &snap)
+        }
+        (Origin::Start, Screen::Home) => {
+            let snap = telemetry::collect_snapshot_async(false).await;
+            ui::render_start_message(bot_name, &snap)
+        }
+        (_, Screen::Status) => {
+            let snap = telemetry::collect_snapshot_async(false).await;
+            ui::render_status_message(bot_name, &snap)
+        }
+        (_, Screen::Temps) => {
+            let snap = telemetry::collect_snapshot_async(false).await;
+            ui::render_temps_message(bot_name, &snap)
+        }
+        (_, Screen::Procs) => {
+            let snap = telemetry::collect_snapshot_async(true).await;
+            ui::render_procs_message(bot_name, &snap)
+        }
+        (_, Screen::Help) => {
+            ui::render_help_message(bot_name, &Command::descriptions().to_string())
+        }
+    };
+
+    (text, ui::keyboard_for(target))
 }
 
 /// Send an HTML-formatted message with link previews disabled.

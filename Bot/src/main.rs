@@ -99,12 +99,14 @@ async fn send_boot_notification(tg_bot: &Bot, cfg: &Config) {
     let snap = telemetry::collect_snapshot_async(false).await;
     let msg = ui::render_boot_message(&cfg.bot_name, &snap);
 
+    let boot_kb = ui::keyboard_for(ui::NavTarget::new(ui::Origin::Boot, ui::Screen::Home));
+
     for attempt in 1..=cfg.boot_retry_attempts {
         match bot::send_html(
             tg_bot,
             cfg.owner_chat_id,
             msg.clone(),
-            Some(ui::home_keyboard()),
+            Some(boot_kb.clone()),
         )
         .await
         {
