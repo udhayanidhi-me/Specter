@@ -1,5 +1,6 @@
 mod bot;
 mod camera;
+mod capture;
 mod config;
 mod telemetry;
 mod ui;
@@ -14,7 +15,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::{bot::Command, camera::CameraCapture, config::Config};
+use crate::{bot::Command, camera::CameraCapture, capture::CaptureManager, config::Config};
 
 #[tokio::main]
 async fn main() {
@@ -36,16 +37,19 @@ async fn main() {
 
     let tg_bot = Bot::new(cfg.bot_token.clone());
 
+    let camera = CameraCapture::new(cfg.camera_device.clone(), cfg.camera_resolution.clone());
+    let capture_mgr = CaptureManager::new(Arc::clone(&cfg), camera.clone());
+
     let mut dispatcher = Dispatcher::builder(tg_bot.clone(), bot::build_handler())
-        .dependencies(dptree::deps![Arc::clone(&cfg)])
+        .dependencies(dptree::deps![Arc::clone(&cfg), capture_mgr.clone()])
         .build();
 
     let shutdown_token = dispatcher.shutdown_token();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_bot = tg_bot.clone();
     let signal_cfg = Arc::clone(&cfg);
+    let signal_capture = capture_mgr.clone();
 
-    let camera = CameraCapture::new(cfg.camera_device.clone(), cfg.camera_resolution.clone());
     let watcher_task = tokio::spawn(watcher::run_gdm_watcher(
         tg_bot.clone(),
         Arc::clone(&cfg),
@@ -57,6 +61,7 @@ async fn main() {
         let signal_name = wait_for_termination_signal().await;
         log::info!("Received {signal_name}; sending offline notification...");
         let _ = shutdown_tx.send(true);
+        signal_capture.stop_all().await;
 
         let reason = telemetry::detect_shutdown_reason();
         let snap = telemetry::collect_shutdown_snapshot().await;

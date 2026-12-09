@@ -12,6 +12,9 @@ pub struct Config {
     pub camera_device: String,
     pub camera_resolution: String,
     pub alert_on_unlock: bool,
+    pub drm_device: Option<String>,
+    pub pulse_runtime_dir: String,
+    pub max_recording_secs: u64,
 }
 
 impl Config {
@@ -69,6 +72,23 @@ impl Config {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let drm_device = env::var("DRM_DEVICE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let pulse_runtime_dir = env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_runtime_dir);
+
+        let max_recording_secs = env::var("MAX_RECORDING_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(300);
+
         Ok(Self {
             bot_token,
             owner_chat_id: ChatId(owner_id),
@@ -78,6 +98,18 @@ impl Config {
             camera_device,
             camera_resolution,
             alert_on_unlock,
+            drm_device,
+            pulse_runtime_dir,
+            max_recording_secs,
         })
     }
+}
+
+fn default_runtime_dir() -> String {
+    let uid = std::fs::read_to_string("/proc/self/loginuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&id| id != u32::MAX)
+        .unwrap_or(1000);
+    format!("/run/user/{uid}")
 }

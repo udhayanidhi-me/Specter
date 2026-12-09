@@ -1,0 +1,518 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use chrono::Local;
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, Command},
+    sync::{Mutex, OwnedMutexGuard},
+    time::{sleep, timeout},
+};
+
+use crate::{
+    camera::{CameraCapture, is_valid_jpeg},
+    config::Config,
+};
+
+const TELEGRAM_MAX_UPLOAD_BYTES: u64 = 49 * 1024 * 1024;
+
+/// Continuous recording channels supported by the `/capture` toolkit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingKind {
+    Screen,
+    Webcam,
+    Mic,
+}
+
+/// Snapshot of active recordings shown in the `/capture` menu.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStatus {
+    pub screen_elapsed_secs: Option<u64>,
+    pub webcam_elapsed_secs: Option<u64>,
+    pub mic_elapsed_secs: Option<u64>,
+}
+
+/// Completed recording artifact ready for upload (deleted automatically when dropped).
+pub struct FinishedRecording {
+    pub path: PathBuf,
+    pub duration_secs: u64,
+    pub size_bytes: u64,
+    pub has_audio: bool,
+}
+
+impl Drop for FinishedRecording {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct ActiveRecording {
+    child: Child,
+    output_path: PathBuf,
+    started_at: Instant,
+    has_audio: bool,
+    _cam_guard: Option<OwnedMutexGuard<()>>,
+}
+
+#[derive(Default)]
+struct CaptureSlots {
+    screen: Option<ActiveRecording>,
+    webcam: Option<ActiveRecording>,
+    mic: Option<ActiveRecording>,
+}
+
+/// Coordinates instant captures and stateful Start/Stop recordings.
+#[derive(Clone)]
+pub struct CaptureManager {
+    cfg: Arc<Config>,
+    camera: CameraCapture,
+    slots: Arc<Mutex<CaptureSlots>>,
+}
+
+impl CaptureManager {
+    pub fn new(cfg: Arc<Config>, camera: CameraCapture) -> Self {
+        Self {
+            cfg,
+            camera,
+            slots: Arc::new(Mutex::new(CaptureSlots::default())),
+        }
+    }
+
+    pub fn camera(&self) -> &CameraCapture {
+        &self.camera
+    }
+
+    /// Return current elapsed seconds for any active recordings.
+    pub async fn status(&self) -> CaptureStatus {
+        let slots = self.slots.lock().await;
+        CaptureStatus {
+            screen_elapsed_secs: slots
+                .screen
+                .as_ref()
+                .map(|r| r.started_at.elapsed().as_secs()),
+            webcam_elapsed_secs: slots
+                .webcam
+                .as_ref()
+                .map(|r| r.started_at.elapsed().as_secs()),
+            mic_elapsed_secs: slots.mic.as_ref().map(|r| r.started_at.elapsed().as_secs()),
+        }
+    }
+
+    /// Capture an instant Wayland screenshot into memory via Linux DRM `kmsgrab` + VAAPI.
+    pub async fn capture_screenshot(&self) -> Result<Vec<u8>, String> {
+        let drm = discover_drm_device(self.cfg.drm_device.as_deref(), Path::new("/dev/dri"))?;
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-device",
+            &drm,
+            "-f",
+            "kmsgrab",
+            "-i",
+            "-",
+            "-vf",
+            "hwmap=derive_device=vaapi,scale_vaapi=format=nv12,hwdownload,format=nv12",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let output = timeout(Duration::from_secs(8), cmd.output())
+            .await
+            .map_err(|_| format!("Timed out capturing screenshot from {drm}"))?
+            .map_err(|e| format!("Failed to run ffmpeg kmsgrab: {e}"))?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("kmsgrab exited with status {}", output.status)
+            } else {
+                err
+            });
+        }
+
+        if !is_valid_jpeg(&output.stdout) {
+            return Err(format!(
+                "Captured invalid screenshot JPEG ({} bytes)",
+                output.stdout.len()
+            ));
+        }
+
+        Ok(output.stdout)
+    }
+
+    /// Start a continuous recording for the requested channel.
+    pub async fn start_recording(&self, kind: RecordingKind) -> Result<(), String> {
+        {
+            let slots = self.slots.lock().await;
+            let already_active = match kind {
+                RecordingKind::Screen => slots.screen.is_some(),
+                RecordingKind::Webcam => slots.webcam.is_some(),
+                RecordingKind::Mic => slots.mic.is_some(),
+            };
+            if already_active {
+                return Err(format!("{kind:?} recording is already running."));
+            }
+        }
+
+        let mut active = match kind {
+            RecordingKind::Screen => self.spawn_screen_recorder()?,
+            RecordingKind::Webcam => self.spawn_webcam_recorder()?,
+            RecordingKind::Mic => self.spawn_mic_recorder()?,
+        };
+
+        // Brief check to catch immediate startup failures (missing device, permission error, etc.).
+        sleep(Duration::from_millis(250)).await;
+        if let Ok(Some(status)) = active.child.try_wait() {
+            let _ = fs::remove_file(&active.output_path);
+            let stderr = read_child_stderr(&mut active.child).await;
+            return Err(if stderr.is_empty() {
+                format!("Recorder exited immediately with {status}")
+            } else {
+                stderr
+            });
+        }
+        active.started_at = Instant::now();
+
+        let mut slots = self.slots.lock().await;
+        match kind {
+            RecordingKind::Screen => slots.screen = Some(active),
+            RecordingKind::Webcam => slots.webcam = Some(active),
+            RecordingKind::Mic => slots.mic = Some(active),
+        }
+
+        Ok(())
+    }
+
+    /// Stop an active recording gracefully so the container metadata is finalized.
+    pub async fn stop_recording(&self, kind: RecordingKind) -> Result<FinishedRecording, String> {
+        let active = {
+            let mut slots = self.slots.lock().await;
+            match kind {
+                RecordingKind::Screen => slots.screen.take(),
+                RecordingKind::Webcam => slots.webcam.take(),
+                RecordingKind::Mic => slots.mic.take(),
+            }
+        };
+
+        let mut active = active.ok_or_else(|| format!("No active {kind:?} recording."))?;
+        let duration_secs = active.started_at.elapsed().as_secs().max(1);
+
+        if let Some(mut stdin) = active.child.stdin.take() {
+            let _ = stdin.write_all(b"q\n").await;
+            let _ = stdin.flush().await;
+        }
+
+        let wait_res = timeout(Duration::from_secs(10), active.child.wait()).await;
+        match wait_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let _ = fs::remove_file(&active.output_path);
+                return Err(format!("Failed waiting for recorder exit: {err}"));
+            }
+            Err(_) => {
+                let _ = active.child.kill().await;
+                let _ = fs::remove_file(&active.output_path);
+                return Err("Timed out finalizing recording.".to_string());
+            }
+        }
+
+        let meta = fs::metadata(&active.output_path).map_err(|e| {
+            let _ = fs::remove_file(&active.output_path);
+            format!("Recording file missing: {e}")
+        })?;
+        let size_bytes = meta.len();
+
+        if size_bytes == 0 {
+            let stderr = read_child_stderr(&mut active.child).await;
+            let _ = fs::remove_file(&active.output_path);
+            return Err(if stderr.is_empty() {
+                "Recorded file was empty.".to_string()
+            } else {
+                stderr
+            });
+        }
+
+        if size_bytes > TELEGRAM_MAX_UPLOAD_BYTES {
+            let _ = fs::remove_file(&active.output_path);
+            return Err(format!(
+                "Recording is {:.1} MiB, exceeding Telegram's 50 MB bot upload limit.",
+                size_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+
+        Ok(FinishedRecording {
+            path: active.output_path,
+            duration_secs,
+            size_bytes,
+            has_audio: active.has_audio,
+        })
+    }
+
+    /// Terminate any active recordings and delete temporary files (called on bot shutdown).
+    pub async fn stop_all(&self) {
+        let taken = {
+            let mut slots = self.slots.lock().await;
+            [slots.screen.take(), slots.webcam.take(), slots.mic.take()]
+        };
+        for mut active in taken.into_iter().flatten() {
+            let _ = active.child.kill().await;
+            let _ = fs::remove_file(&active.output_path);
+        }
+    }
+
+    fn spawn_screen_recorder(&self) -> Result<ActiveRecording, String> {
+        let drm = discover_drm_device(self.cfg.drm_device.as_deref(), Path::new("/dev/dri"))?;
+        let out_path = temp_recording_path("screen", "mp4");
+        let has_audio = has_pulse_socket(&self.cfg.pulse_runtime_dir);
+        let max_secs = self.cfg.max_recording_secs.to_string();
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-y")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args([
+                "-device",
+                &drm,
+                "-framerate",
+                "30",
+                "-f",
+                "kmsgrab",
+                "-i",
+                "-",
+            ]);
+
+        if has_audio {
+            cmd.env("XDG_RUNTIME_DIR", &self.cfg.pulse_runtime_dir);
+            cmd.args(["-f", "pulse", "-i", "@DEFAULT_MONITOR@"]);
+        }
+
+        cmd.args([
+            "-t",
+            &max_secs,
+            "-vf",
+            "hwmap=derive_device=vaapi,scale_vaapi=format=nv12:mode=fast",
+            "-c:v",
+            "h264_vaapi",
+            "-qp",
+            "26",
+        ]);
+
+        if has_audio {
+            cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        }
+
+        cmd.args(["-movflags", "+faststart"])
+            .arg(&out_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start screen recording: {e}"))?;
+        Ok(ActiveRecording {
+            child,
+            output_path: out_path,
+            started_at: Instant::now(),
+            has_audio,
+            _cam_guard: None,
+        })
+    }
+
+    fn spawn_webcam_recorder(&self) -> Result<ActiveRecording, String> {
+        let cam_guard = self
+            .camera
+            .try_lock_owned()
+            .ok_or_else(|| "Webcam is currently busy. Try again in a moment.".to_string())?;
+        let out_path = temp_recording_path("webcam", "mp4");
+        let has_audio = has_pulse_socket(&self.cfg.pulse_runtime_dir);
+        let max_secs = self.cfg.max_recording_secs.to_string();
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-y")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args([
+                "-f",
+                "v4l2",
+                "-input_format",
+                "mjpeg",
+                "-video_size",
+                self.camera.resolution(),
+                "-framerate",
+                "30",
+                "-i",
+                self.camera.device(),
+            ]);
+
+        if has_audio {
+            cmd.env("XDG_RUNTIME_DIR", &self.cfg.pulse_runtime_dir);
+            cmd.args(["-f", "pulse", "-i", "default"]);
+        }
+
+        cmd.args([
+            "-t",
+            &max_secs,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+
+        if has_audio {
+            cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+        }
+
+        cmd.args(["-movflags", "+faststart"])
+            .arg(&out_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start webcam recording: {e}"))?;
+        Ok(ActiveRecording {
+            child,
+            output_path: out_path,
+            started_at: Instant::now(),
+            has_audio,
+            _cam_guard: Some(cam_guard),
+        })
+    }
+
+    fn spawn_mic_recorder(&self) -> Result<ActiveRecording, String> {
+        if !has_pulse_socket(&self.cfg.pulse_runtime_dir) {
+            return Err("Audio server (PipeWire) is not active right now.".to_string());
+        }
+
+        let out_path = temp_recording_path("mic", "ogg");
+        let max_secs = self.cfg.max_recording_secs.to_string();
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.env("XDG_RUNTIME_DIR", &self.cfg.pulse_runtime_dir)
+            .arg("-y")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args([
+                "-f", "pulse", "-i", "default", "-t", &max_secs, "-c:a", "libopus", "-b:a", "64k",
+            ])
+            .arg(&out_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start mic recording: {e}"))?;
+        Ok(ActiveRecording {
+            child,
+            output_path: out_path,
+            started_at: Instant::now(),
+            has_audio: true,
+            _cam_guard: None,
+        })
+    }
+}
+
+fn temp_recording_path(prefix: &str, ext: &str) -> PathBuf {
+    let ts = Local::now().format("%Y%m%d_%H%M%S_%3f");
+    std::env::temp_dir().join(format!("specter_{prefix}_{ts}.{ext}"))
+}
+
+fn has_pulse_socket(runtime_dir: &str) -> bool {
+    Path::new(runtime_dir).join("pulse/native").exists()
+}
+
+/// Locate an active DRM card device (preferring explicit override if provided).
+pub fn discover_drm_device(preferred: Option<&str>, dri_dir: &Path) -> Result<String, String> {
+    if let Some(dev) = preferred {
+        if Path::new(dev).exists() {
+            return Ok(dev.to_string());
+        }
+        return Err(format!("Configured DRM device '{dev}' does not exist."));
+    }
+
+    let entries =
+        fs::read_dir(dri_dir).map_err(|e| format!("Cannot read {}: {e}", dri_dir.display()))?;
+    let mut cards: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with("card") {
+                Some(e.path().to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    cards.sort();
+
+    cards
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("No DRM card devices found in {}", dri_dir.display()))
+}
+
+async fn read_child_stderr(child: &mut Child) -> String {
+    use tokio::io::AsyncReadExt;
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = timeout(Duration::from_millis(500), stderr.read_to_end(&mut buf)).await;
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_sorted_drm_card() {
+        let tmp = std::env::temp_dir().join(format!("specter_dri_test_{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("renderD128"), b"").unwrap();
+        fs::write(tmp.join("card1"), b"").unwrap();
+        fs::write(tmp.join("card0"), b"").unwrap();
+
+        let found = discover_drm_device(None, &tmp).unwrap();
+        fs::remove_dir_all(&tmp).ok();
+        assert!(found.ends_with("card0"));
+    }
+
+    #[test]
+    fn prefers_explicit_drm_override_when_present() {
+        let tmp = std::env::temp_dir().join(format!("specter_dri_pref_{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let card1 = tmp.join("card1");
+        fs::write(&card1, b"").unwrap();
+
+        let found = discover_drm_device(Some(card1.to_str().unwrap()), &tmp).unwrap();
+        fs::remove_dir_all(&tmp).ok();
+        assert_eq!(found, card1.to_str().unwrap());
+    }
+}

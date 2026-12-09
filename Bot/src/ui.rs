@@ -1,6 +1,8 @@
+use chrono::Local;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::{
+    capture::CaptureStatus,
     telemetry::{
         SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes,
         format_duration,
@@ -39,6 +41,7 @@ pub enum Screen {
     Status,
     Temps,
     Procs,
+    Capture,
     Help,
 }
 
@@ -49,6 +52,7 @@ impl Screen {
             Self::Status => "st",
             Self::Temps => "t",
             Self::Procs => "p",
+            Self::Capture => "cap",
             Self::Help => "hp",
         }
     }
@@ -59,9 +63,78 @@ impl Screen {
             "st" => Some(Self::Status),
             "t" => Some(Self::Temps),
             "p" => Some(Self::Procs),
+            "cap" => Some(Self::Capture),
             "hp" => Some(Self::Help),
             _ => None,
         }
+    }
+}
+
+/// Interactive actions inside the `/capture` toolkit (`cap:<origin>:<action>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureAction {
+    Screenshot,
+    WebcamPic,
+    ScreenStart,
+    ScreenStop,
+    WebcamStart,
+    WebcamStop,
+    MicStart,
+    MicStop,
+}
+
+impl CaptureAction {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Screenshot => "ss",
+            Self::WebcamPic => "wp",
+            Self::ScreenStart => "srs",
+            Self::ScreenStop => "srx",
+            Self::WebcamStart => "wrs",
+            Self::WebcamStop => "wrx",
+            Self::MicStart => "mrs",
+            Self::MicStop => "mrx",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "ss" => Some(Self::Screenshot),
+            "wp" => Some(Self::WebcamPic),
+            "srs" => Some(Self::ScreenStart),
+            "srx" => Some(Self::ScreenStop),
+            "wrs" => Some(Self::WebcamStart),
+            "wrx" => Some(Self::WebcamStop),
+            "mrs" => Some(Self::MicStart),
+            "mrx" => Some(Self::MicStop),
+            _ => None,
+        }
+    }
+}
+
+/// Callback payload for `/capture` toolkit actions (`cap:<origin>:<action>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureCallback {
+    pub origin: Origin,
+    pub action: CaptureAction,
+}
+
+impl CaptureCallback {
+    pub const fn new(origin: Origin, action: CaptureAction) -> Self {
+        Self { origin, action }
+    }
+
+    pub fn to_callback_data(self) -> String {
+        format!("cap:{}:{}", self.origin.code(), self.action.code())
+    }
+
+    pub fn from_callback_data(data: &str) -> Option<Self> {
+        let rest = data.strip_prefix("cap:")?;
+        let (origin_code, action_code) = rest.split_once(':')?;
+        Some(Self {
+            origin: Origin::from_code(origin_code)?,
+            action: CaptureAction::from_code(action_code)?,
+        })
     }
 }
 
@@ -140,14 +213,20 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
                     NavTarget::new(Origin::Start, Screen::Procs).to_callback_data(),
                 ),
                 InlineKeyboardButton::callback(
+                    "🧰 Capture",
+                    NavTarget::new(Origin::Start, Screen::Capture).to_callback_data(),
+                ),
+            ],
+            vec![
+                InlineKeyboardButton::callback(
+                    "🔄 Refresh",
+                    NavTarget::new(Origin::Start, Screen::Home).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
                     "ℹ️ Help",
                     NavTarget::new(Origin::Start, Screen::Help).to_callback_data(),
                 ),
             ],
-            vec![InlineKeyboardButton::callback(
-                "🔄 Refresh",
-                NavTarget::new(Origin::Start, Screen::Home).to_callback_data(),
-            )],
         ]),
         (_, Screen::Status) => InlineKeyboardMarkup::new(vec![
             vec![
@@ -183,7 +262,97 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
                 ),
             ]])
         }
+        (_, Screen::Capture) => capture_keyboard(origin, &CaptureStatus::default()),
     }
+}
+
+/// Build the dynamic `/capture` toolkit keyboard reflecting active Start/Stop states.
+pub fn capture_keyboard(origin: Origin, status: &CaptureStatus) -> InlineKeyboardMarkup {
+    let screen_btn = match status.screen_elapsed_secs {
+        Some(secs) => InlineKeyboardButton::callback(
+            format!("⏹️ Stop Screen Rec ({})", format_duration(secs)),
+            CaptureCallback::new(origin, CaptureAction::ScreenStop).to_callback_data(),
+        ),
+        None => InlineKeyboardButton::callback(
+            "🎥 Start Screen Rec",
+            CaptureCallback::new(origin, CaptureAction::ScreenStart).to_callback_data(),
+        ),
+    };
+
+    let webcam_btn = match status.webcam_elapsed_secs {
+        Some(secs) => InlineKeyboardButton::callback(
+            format!("⏹️ Stop Webcam Rec ({})", format_duration(secs)),
+            CaptureCallback::new(origin, CaptureAction::WebcamStop).to_callback_data(),
+        ),
+        None => InlineKeyboardButton::callback(
+            "📹 Start Webcam Rec",
+            CaptureCallback::new(origin, CaptureAction::WebcamStart).to_callback_data(),
+        ),
+    };
+
+    let mic_btn = match status.mic_elapsed_secs {
+        Some(secs) => InlineKeyboardButton::callback(
+            format!("⏹️ Stop Mic Rec ({})", format_duration(secs)),
+            CaptureCallback::new(origin, CaptureAction::MicStop).to_callback_data(),
+        ),
+        None => InlineKeyboardButton::callback(
+            "🎙️ Start Mic Rec",
+            CaptureCallback::new(origin, CaptureAction::MicStart).to_callback_data(),
+        ),
+    };
+
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback(
+                "🖥️ Screenshot",
+                CaptureCallback::new(origin, CaptureAction::Screenshot).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "📸 Webcam Pic",
+                CaptureCallback::new(origin, CaptureAction::WebcamPic).to_callback_data(),
+            ),
+        ],
+        vec![screen_btn],
+        vec![webcam_btn],
+        vec![mic_btn],
+        vec![
+            InlineKeyboardButton::callback(
+                "🔄 Refresh",
+                NavTarget::new(origin, Screen::Capture).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "⬅️ Back",
+                NavTarget::new(origin, Screen::Home).to_callback_data(),
+            ),
+        ],
+    ])
+}
+
+/// Render the `/capture` toolkit message showing active recording states.
+pub fn render_capture_menu(bot_name: &str, status: &CaptureStatus) -> String {
+    let now_str = Local::now().format("%d %b %Y, %I:%M:%S %p").to_string();
+    let format_state = |elapsed: Option<u64>| match elapsed {
+        Some(secs) => format!(
+            "🔴 Recording · <code>{}</code>",
+            escape_html(&format_duration(secs))
+        ),
+        None => "Idle".to_string(),
+    };
+
+    format!(
+        "🧰 <b>{} — Capture Toolkit</b>\n\
+        <b>Updated:</b> <code>{}</code>\n\n\
+        <blockquote>\
+        <b>Screen Rec:</b> {}\n\
+        <b>Webcam Rec:</b> {}\n\
+        <b>Mic Audio:</b> {}\
+        </blockquote>",
+        escape_html(bot_name),
+        escape_html(&now_str),
+        format_state(status.screen_elapsed_secs),
+        format_state(status.webcam_elapsed_secs),
+        format_state(status.mic_elapsed_secs),
+    )
 }
 
 /// Render the automatic boot notification sent when the PC powers on.
@@ -651,5 +820,38 @@ mod tests {
         assert!(caption.contains("Failed GDM password attempt!"));
         assert!(caption.contains("neo"));
         assert!(caption.len() <= 1024);
+    }
+
+    #[test]
+    fn capture_callback_roundtrips_and_toggles_start_stop() {
+        let cb = CaptureCallback::new(Origin::Start, CaptureAction::ScreenStart);
+        let data = cb.to_callback_data();
+        assert_eq!(CaptureCallback::from_callback_data(&data), Some(cb));
+
+        let idle_kb = capture_keyboard(Origin::Start, &CaptureStatus::default());
+        let idle_labels: Vec<_> = idle_kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| b.text.as_str())
+            .collect();
+        assert!(idle_labels.contains(&"🎥 Start Screen Rec"));
+        assert!(idle_labels.contains(&"⬅️ Back"));
+
+        let active_kb = capture_keyboard(
+            Origin::Start,
+            &CaptureStatus {
+                screen_elapsed_secs: Some(12),
+                webcam_elapsed_secs: None,
+                mic_elapsed_secs: None,
+            },
+        );
+        let active_labels: Vec<_> = active_kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| b.text.as_str())
+            .collect();
+        assert!(active_labels.iter().any(|l| l.contains("Stop Screen Rec")));
     }
 }

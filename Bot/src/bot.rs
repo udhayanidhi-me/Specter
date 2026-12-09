@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
+use chrono::Local;
 use teloxide::{
     dispatching::UpdateHandler,
     prelude::*,
-    types::{InlineKeyboardMarkup, InputFile, LinkPreviewOptions, ParseMode},
+    types::{ChatAction, InlineKeyboardMarkup, InputFile, LinkPreviewOptions, ParseMode},
     utils::command::BotCommands,
 };
 
 use crate::{
+    capture::{CaptureManager, RecordingKind},
     config::Config,
     telemetry,
-    ui::{self, NavTarget, Origin, Screen},
+    ui::{self, CaptureAction, CaptureCallback, NavTarget, Origin, Screen},
 };
 
 /// Supported slash commands registered with Telegram's command menu.
@@ -29,6 +31,8 @@ pub enum Command {
     Temps,
     #[command(description = "top processes by CPU and memory")]
     Procs,
+    #[command(description = "open the screenshot, video & audio capture toolkit")]
+    Capture,
     #[command(description = "display available commands")]
     Help,
 }
@@ -56,50 +60,234 @@ async fn handle_command(
     msg: Message,
     cmd: Command,
     cfg: Arc<Config>,
+    capture: CaptureManager,
 ) -> ResponseResult<()> {
     let screen = match cmd {
         Command::Start => Screen::Home,
         Command::Status => Screen::Status,
         Command::Temps => Screen::Temps,
         Command::Procs => Screen::Procs,
+        Command::Capture => Screen::Capture,
         Command::Help => Screen::Help,
     };
 
     let target = NavTarget::new(Origin::Start, screen);
-    let (text, keyboard) = render_target(target, &cfg.bot_name).await;
+    let (text, keyboard) = render_target(target, &cfg.bot_name, &capture).await;
     send_html(&bot, msg.chat.id, text, Some(keyboard)).await?;
     Ok(())
 }
 
-async fn handle_callback(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> ResponseResult<()> {
+async fn handle_callback(
+    bot: Bot,
+    q: CallbackQuery,
+    cfg: Arc<Config>,
+    capture: CaptureManager,
+) -> ResponseResult<()> {
     let Some(data) = q.data.as_deref() else {
         bot.answer_callback_query(q.id).await?;
         return Ok(());
     };
 
-    let Some(target) = NavTarget::from_callback_data(data) else {
-        bot.answer_callback_query(q.id)
-            .text("Unknown action")
-            .await?;
+    if let Some(target) = NavTarget::from_callback_data(data) {
+        let (text, keyboard) = render_target(target, &cfg.bot_name, &capture).await;
+        bot.answer_callback_query(q.id.clone()).await?;
+        if let Some(msg) = q.regular_message() {
+            edit_html_message(&bot, msg.chat.id, msg.id, text, keyboard).await?;
+        }
         return Ok(());
-    };
+    }
 
-    let (text, keyboard) = render_target(target, &cfg.bot_name).await;
-    bot.answer_callback_query(q.id.clone()).await?;
+    if let Some(cap_cb) = CaptureCallback::from_callback_data(data) {
+        return handle_capture_callback(bot, q, cfg, capture, cap_cb).await;
+    }
 
-    if let Some(msg) = q.regular_message() {
-        let edit_res = bot
-            .edit_message_text(msg.chat.id, msg.id, text)
-            .parse_mode(ParseMode::Html)
-            .link_preview_options(disabled_link_preview())
-            .reply_markup(keyboard)
-            .await;
+    bot.answer_callback_query(q.id)
+        .text("Unknown action")
+        .await?;
+    Ok(())
+}
 
-        if let Err(err) = edit_res {
-            let err_str = err.to_string();
-            // Ignore benign error when the user taps Refresh without any text change.
-            if !err_str.contains("message is not modified") {
-                return Err(err);
+async fn handle_capture_callback(
+    bot: Bot,
+    q: CallbackQuery,
+    cfg: Arc<Config>,
+    capture: CaptureManager,
+    cb: CaptureCallback,
+) -> ResponseResult<()> {
+    let chat_id = q
+        .regular_message()
+        .map(|m| m.chat.id)
+        .unwrap_or(cfg.owner_chat_id);
+
+    match cb.action {
+        CaptureAction::Screenshot => {
+            bot.answer_callback_query(q.id.clone())
+                .text("Capturing screenshot...")
+                .await?;
+            let _ = bot.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
+            match capture.capture_screenshot().await {
+                Ok(jpeg) => {
+                    let fname = format!("screenshot_{}.jpg", Local::now().format("%Y%m%d_%H%M%S"));
+                    let caption = format!(
+                        "🖥️ <b>{} — Screenshot</b>\n<code>{}</code>",
+                        ui::escape_html(&cfg.bot_name),
+                        Local::now().format("%d %b %Y, %I:%M:%S %p")
+                    );
+                    send_photo_html(
+                        &bot,
+                        chat_id,
+                        InputFile::memory(jpeg).file_name(fname),
+                        caption,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    send_html(
+                        &bot,
+                        chat_id,
+                        format!(
+                            "❌ Screenshot failed: <code>{}</code>",
+                            ui::escape_html(&err)
+                        ),
+                        None,
+                    )
+                    .await?;
+                }
+            }
+        }
+        CaptureAction::WebcamPic => {
+            bot.answer_callback_query(q.id.clone())
+                .text("Capturing webcam photo...")
+                .await?;
+            let _ = bot.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
+            match capture.camera().capture_jpeg().await {
+                Ok(jpeg) => {
+                    let fname = format!("webcam_{}.jpg", Local::now().format("%Y%m%d_%H%M%S"));
+                    let caption = format!(
+                        "📸 <b>{} — Webcam Snap</b>\n<code>{}</code>",
+                        ui::escape_html(&cfg.bot_name),
+                        Local::now().format("%d %b %Y, %I:%M:%S %p")
+                    );
+                    send_photo_html(
+                        &bot,
+                        chat_id,
+                        InputFile::memory(jpeg).file_name(fname),
+                        caption,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    send_html(
+                        &bot,
+                        chat_id,
+                        format!(
+                            "❌ Webcam snap failed: <code>{}</code>",
+                            ui::escape_html(&err)
+                        ),
+                        None,
+                    )
+                    .await?;
+                }
+            }
+        }
+        CaptureAction::ScreenStart | CaptureAction::WebcamStart | CaptureAction::MicStart => {
+            let kind = match cb.action {
+                CaptureAction::ScreenStart => RecordingKind::Screen,
+                CaptureAction::WebcamStart => RecordingKind::Webcam,
+                _ => RecordingKind::Mic,
+            };
+
+            match capture.start_recording(kind).await {
+                Ok(()) => {
+                    bot.answer_callback_query(q.id.clone())
+                        .text("Recording started")
+                        .await?;
+                    refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+                }
+                Err(err) => {
+                    bot.answer_callback_query(q.id.clone())
+                        .text(truncate_callback_alert(&err))
+                        .show_alert(true)
+                        .await?;
+                }
+            }
+        }
+        CaptureAction::ScreenStop | CaptureAction::WebcamStop | CaptureAction::MicStop => {
+            let kind = match cb.action {
+                CaptureAction::ScreenStop => RecordingKind::Screen,
+                CaptureAction::WebcamStop => RecordingKind::Webcam,
+                _ => RecordingKind::Mic,
+            };
+
+            bot.answer_callback_query(q.id.clone())
+                .text("Finalizing & uploading...")
+                .await?;
+
+            let stop_res = capture.stop_recording(kind).await;
+            refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+
+            match stop_res {
+                Ok(rec) => {
+                    let duration_u32 = u32::try_from(rec.duration_secs).unwrap_or(u32::MAX);
+                    let size_mb = rec.size_bytes as f64 / (1024.0 * 1024.0);
+                    match kind {
+                        RecordingKind::Screen | RecordingKind::Webcam => {
+                            let label = if kind == RecordingKind::Screen {
+                                "Screen Recording"
+                            } else {
+                                "Webcam Video"
+                            };
+                            let _ = bot.send_chat_action(chat_id, ChatAction::UploadVideo).await;
+                            let audio_tag = if rec.has_audio {
+                                "with audio"
+                            } else {
+                                "video only"
+                            };
+                            let caption = format!(
+                                "🎬 <b>{} — {}</b>\n<code>{}s · {:.1} MiB · {}</code>",
+                                ui::escape_html(&cfg.bot_name),
+                                label,
+                                rec.duration_secs,
+                                size_mb,
+                                audio_tag
+                            );
+                            bot.send_video(chat_id, InputFile::file(&rec.path))
+                                .duration(duration_u32)
+                                .supports_streaming(true)
+                                .caption(caption)
+                                .parse_mode(ParseMode::Html)
+                                .await?;
+                        }
+                        RecordingKind::Mic => {
+                            let _ = bot.send_chat_action(chat_id, ChatAction::UploadVoice).await;
+                            let caption = format!(
+                                "🎙️ <b>{} — Mic Audio</b>\n<code>{}s · {:.2} MiB</code>",
+                                ui::escape_html(&cfg.bot_name),
+                                rec.duration_secs,
+                                size_mb
+                            );
+                            bot.send_voice(chat_id, InputFile::file(&rec.path))
+                                .duration(duration_u32)
+                                .caption(caption)
+                                .parse_mode(ParseMode::Html)
+                                .await?;
+                        }
+                    }
+                    // `rec` drops here and removes the temp file after upload completes.
+                    drop(rec);
+                }
+                Err(err) => {
+                    send_html(
+                        &bot,
+                        chat_id,
+                        format!(
+                            "❌ Recording failed: <code>{}</code>",
+                            ui::escape_html(&err)
+                        ),
+                        None,
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -107,34 +295,107 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, cfg: Arc<Config>) -> Respon
     Ok(())
 }
 
-async fn render_target(target: NavTarget, bot_name: &str) -> (String, InlineKeyboardMarkup) {
-    let text = match (target.origin, target.screen) {
+async fn refresh_capture_menu(
+    bot: &Bot,
+    q: &CallbackQuery,
+    bot_name: &str,
+    capture: &CaptureManager,
+    origin: Origin,
+) -> ResponseResult<()> {
+    if let Some(msg) = q.regular_message() {
+        let status = capture.status().await;
+        let text = ui::render_capture_menu(bot_name, &status);
+        let kb = ui::capture_keyboard(origin, &status);
+        edit_html_message(bot, msg.chat.id, msg.id, text, kb).await?;
+    }
+    Ok(())
+}
+
+async fn edit_html_message(
+    bot: &Bot,
+    chat_id: ChatId,
+    msg_id: teloxide::types::MessageId,
+    text: String,
+    keyboard: InlineKeyboardMarkup,
+) -> ResponseResult<()> {
+    let edit_res = bot
+        .edit_message_text(chat_id, msg_id, text)
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(disabled_link_preview())
+        .reply_markup(keyboard)
+        .await;
+
+    if let Err(err) = edit_res {
+        let err_str = err.to_string();
+        if !err_str.contains("message is not modified") {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+async fn render_target(
+    target: NavTarget,
+    bot_name: &str,
+    capture: &CaptureManager,
+) -> (String, InlineKeyboardMarkup) {
+    match (target.origin, target.screen) {
         (Origin::Boot, Screen::Home) => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_boot_message(bot_name, &snap)
+            (
+                ui::render_boot_message(bot_name, &snap),
+                ui::keyboard_for(target),
+            )
         }
         (Origin::Start, Screen::Home) => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_start_message(bot_name, &snap)
+            (
+                ui::render_start_message(bot_name, &snap),
+                ui::keyboard_for(target),
+            )
         }
         (_, Screen::Status) => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_status_message(bot_name, &snap)
+            (
+                ui::render_status_message(bot_name, &snap),
+                ui::keyboard_for(target),
+            )
         }
         (_, Screen::Temps) => {
             let snap = telemetry::collect_snapshot_async(false).await;
-            ui::render_temps_message(bot_name, &snap)
+            (
+                ui::render_temps_message(bot_name, &snap),
+                ui::keyboard_for(target),
+            )
         }
         (_, Screen::Procs) => {
             let snap = telemetry::collect_snapshot_async(true).await;
-            ui::render_procs_message(bot_name, &snap)
+            (
+                ui::render_procs_message(bot_name, &snap),
+                ui::keyboard_for(target),
+            )
         }
-        (_, Screen::Help) => {
-            ui::render_help_message(bot_name, &Command::descriptions().to_string())
+        (origin, Screen::Capture) => {
+            let status = capture.status().await;
+            (
+                ui::render_capture_menu(bot_name, &status),
+                ui::capture_keyboard(origin, &status),
+            )
         }
-    };
+        (_, Screen::Help) => (
+            ui::render_help_message(bot_name, &Command::descriptions().to_string()),
+            ui::keyboard_for(target),
+        ),
+    }
+}
 
-    (text, ui::keyboard_for(target))
+/// Telegram limits `answerCallbackQuery` alert text to 200 characters.
+fn truncate_callback_alert(text: &str) -> String {
+    let mut out: String = text.chars().take(195).collect();
+    if text.chars().count() > 195 {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Send an HTML-formatted message with link previews disabled.

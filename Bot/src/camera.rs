@@ -1,6 +1,10 @@
 use std::{process::Stdio, sync::Arc, time::Duration};
 
-use tokio::{process::Command, sync::Mutex, time::timeout};
+use tokio::{
+    process::Command,
+    sync::{Mutex, OwnedMutexGuard},
+    time::timeout,
+};
 
 /// Fast in-memory webcam capture backed by `ffmpeg` V4L2 MJPG -> JPEG pipe.
 #[derive(Clone)]
@@ -19,9 +23,24 @@ impl CameraCapture {
         }
     }
 
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    pub fn resolution(&self) -> &str {
+        &self.resolution
+    }
+
+    /// Try to acquire exclusive webcam access without waiting (used for continuous recording).
+    pub fn try_lock_owned(&self) -> Option<OwnedMutexGuard<()>> {
+        Arc::clone(&self.lock).try_lock_owned().ok()
+    }
+
     /// Capture a single JPEG frame directly into memory (no temp files).
     pub async fn capture_jpeg(&self) -> Result<Vec<u8>, String> {
-        let _guard = self.lock.lock().await;
+        let _guard = self.lock.try_lock().map_err(|_| {
+            "Webcam is busy (video recording or another capture active)".to_string()
+        })?;
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
