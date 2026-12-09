@@ -11,7 +11,7 @@ use chrono::Local;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex, OwnedMutexGuard},
+    sync::{Mutex, OwnedMutexGuard, mpsc},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -22,6 +22,39 @@ use crate::{
 };
 
 const TELEGRAM_MAX_UPLOAD_BYTES: u64 = 49 * 1024 * 1024;
+
+/// Audio backend selected for `ffmpeg` microphone/desktop capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioInput {
+    Pulse { runtime_dir: String },
+    Alsa,
+}
+
+/// Select PipeWire/Pulse if active, otherwise fall back to ALSA if capture hardware exists.
+pub fn select_audio_input(pulse_runtime_dir: &str) -> Result<AudioInput, String> {
+    if has_pulse_socket(pulse_runtime_dir) {
+        return Ok(AudioInput::Pulse {
+            runtime_dir: pulse_runtime_dir.to_string(),
+        });
+    }
+    if has_alsa_capture_device(Path::new("/dev/snd")) {
+        return Ok(AudioInput::Alsa);
+    }
+    Err("No active PipeWire socket or ALSA capture device found.".to_string())
+}
+
+/// Apply the selected audio input (`-f pulse -i <src>` or `-f alsa -i default`) to an `ffmpeg` command.
+pub fn apply_audio_input(cmd: &mut Command, audio: &AudioInput, pulse_source: &str) {
+    match audio {
+        AudioInput::Pulse { runtime_dir } => {
+            cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+            cmd.args(["-f", "pulse", "-i", pulse_source]);
+        }
+        AudioInput::Alsa => {
+            cmd.args(["-f", "alsa", "-i", "default"]);
+        }
+    }
+}
 
 /// Continuous recording channels supported by the `/capture` toolkit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,21 +103,34 @@ struct CaptureSlots {
     mic: Option<ActiveRecording>,
 }
 
+type AutoFinishedRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<(RecordingKind, ActiveRecording)>>>>;
+
 /// Coordinates instant captures and stateful Start/Stop recordings.
 #[derive(Clone)]
 pub struct CaptureManager {
     cfg: Arc<Config>,
     camera: CameraCapture,
     slots: Arc<Mutex<CaptureSlots>>,
+    auto_tx: mpsc::UnboundedSender<(RecordingKind, ActiveRecording)>,
+    auto_rx: AutoFinishedRx,
 }
 
 impl CaptureManager {
     pub fn new(cfg: Arc<Config>, camera: CameraCapture) -> Self {
+        let (auto_tx, auto_rx) = mpsc::unbounded_channel();
         Self {
             cfg,
             camera,
             slots: Arc::new(Mutex::new(CaptureSlots::default())),
+            auto_tx,
+            auto_rx: Arc::new(Mutex::new(Some(auto_rx))),
         }
+    }
+
+    pub async fn take_auto_finished_receiver(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<(RecordingKind, ActiveRecording)>> {
+        self.auto_rx.lock().await.take()
     }
 
     pub fn camera(&self) -> &CameraCapture {
@@ -196,13 +242,45 @@ impl CaptureManager {
             });
         }
         active.started_at = Instant::now();
+        let token_started_at = active.started_at;
 
-        let mut slots = self.slots.lock().await;
-        match kind {
-            RecordingKind::Screen => slots.screen = Some(active),
-            RecordingKind::Webcam => slots.webcam = Some(active),
-            RecordingKind::Mic => slots.mic = Some(active),
+        {
+            let mut slots = self.slots.lock().await;
+            match kind {
+                RecordingKind::Screen => slots.screen = Some(active),
+                RecordingKind::Webcam => slots.webcam = Some(active),
+                RecordingKind::Mic => slots.mic = Some(active),
+            }
         }
+
+        let watch_mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                let exited = {
+                    let mut slots = watch_mgr.slots.lock().await;
+                    let slot = match kind {
+                        RecordingKind::Screen => &mut slots.screen,
+                        RecordingKind::Webcam => &mut slots.webcam,
+                        RecordingKind::Mic => &mut slots.mic,
+                    };
+                    match slot.as_mut() {
+                        Some(rec) if rec.started_at == token_started_at => {
+                            if matches!(rec.child.try_wait(), Ok(Some(_))) {
+                                slot.take()
+                            } else {
+                                None
+                            }
+                        }
+                        _ => return,
+                    }
+                };
+                if let Some(finished) = exited {
+                    let _ = watch_mgr.auto_tx.send((kind, finished));
+                    return;
+                }
+            }
+        });
 
         Ok(())
     }
@@ -223,7 +301,9 @@ impl CaptureManager {
     ) -> Result<FinishedRecording, String> {
         let duration_secs = active.started_at.elapsed().as_secs().max(1);
 
-        if let Some(pid) = active.child.id() {
+        if !matches!(active.child.try_wait(), Ok(Some(_)))
+            && let Some(pid) = active.child.id()
+        {
             send_sigint(pid);
         }
 
@@ -353,7 +433,8 @@ impl CaptureManager {
             .try_lock_owned()
             .ok_or_else(|| "Webcam is currently busy. Try again in a moment.".to_string())?;
         let out_path = temp_recording_path("webcam", "mp4");
-        let has_audio = has_pulse_socket(&self.cfg.pulse_runtime_dir);
+        let audio = select_audio_input(&self.cfg.pulse_runtime_dir).ok();
+        let has_audio = audio.is_some();
         let max_secs = self.cfg.max_recording_secs.to_string();
 
         let mut cmd = Command::new("ffmpeg");
@@ -373,9 +454,8 @@ impl CaptureManager {
                 self.camera.device(),
             ]);
 
-        if has_audio {
-            cmd.env("XDG_RUNTIME_DIR", &self.cfg.pulse_runtime_dir);
-            cmd.args(["-f", "pulse", "-i", "default"]);
+        if let Some(ref audio_in) = audio {
+            apply_audio_input(&mut cmd, audio_in, "default");
         }
 
         cmd.args([
@@ -417,21 +497,17 @@ impl CaptureManager {
     }
 
     fn spawn_mic_recorder(&self) -> Result<ActiveRecording, String> {
-        if !has_pulse_socket(&self.cfg.pulse_runtime_dir) {
-            return Err("Audio server (PipeWire) is not active right now.".to_string());
-        }
+        let audio = select_audio_input(&self.cfg.pulse_runtime_dir)?;
 
         let out_path = temp_recording_path("mic", "ogg");
         let max_secs = self.cfg.max_recording_secs.to_string();
 
         let mut cmd = Command::new("ffmpeg");
-        cmd.env("XDG_RUNTIME_DIR", &self.cfg.pulse_runtime_dir)
-            .arg("-nostdin")
+        cmd.arg("-nostdin")
             .arg("-y")
-            .args(["-hide_banner", "-loglevel", "error"])
-            .args([
-                "-f", "pulse", "-i", "default", "-t", &max_secs, "-c:a", "libopus", "-b:a", "64k",
-            ])
+            .args(["-hide_banner", "-loglevel", "error"]);
+        apply_audio_input(&mut cmd, &audio, "default");
+        cmd.args(["-t", &max_secs, "-c:a", "libopus", "-b:a", "64k"])
             .arg(&out_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -498,6 +574,16 @@ fn has_pulse_socket(runtime_dir: &str) -> bool {
     Path::new(runtime_dir).join("pulse/native").exists()
 }
 
+fn has_alsa_capture_device(snd_dir: &Path) -> bool {
+    fs::read_dir(snd_dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|e| {
+            e.file_name()
+                .into_string()
+                .is_ok_and(|name| name.starts_with("pcmC") && name.ends_with('c'))
+        })
+    })
+}
+
 /// Locate an active DRM card device (preferring explicit override if provided).
 pub fn discover_drm_device(preferred: Option<&str>, dri_dir: &Path) -> Result<String, String> {
     if let Some(dev) = preferred {
@@ -555,5 +641,25 @@ mod tests {
         let found = discover_drm_device(Some(card1.to_str().unwrap()), &tmp).unwrap();
         fs::remove_dir_all(&tmp).ok();
         assert_eq!(found, card1.to_str().unwrap());
+    }
+
+    #[test]
+    fn detects_pulse_socket_and_alsa_capture_nodes() {
+        let tmp = std::env::temp_dir().join(format!("specter_audio_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("pulse")).unwrap();
+        assert!(!has_pulse_socket(tmp.to_str().unwrap()));
+        fs::write(tmp.join("pulse/native"), b"").unwrap();
+        assert!(has_pulse_socket(tmp.to_str().unwrap()));
+
+        let snd = tmp.join("snd");
+        fs::create_dir_all(&snd).unwrap();
+        assert!(!has_alsa_capture_device(&snd));
+        fs::write(snd.join("pcmC1D0p"), b"").unwrap();
+        assert!(!has_alsa_capture_device(&snd));
+        fs::write(snd.join("pcmC1D0c"), b"").unwrap();
+        assert!(has_alsa_capture_device(&snd));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1641,6 +1641,7 @@ dependencies = [
  "sysinfo",
  "teloxide",
  "tokio",
+ "url",
 ]
 
 [[package]]

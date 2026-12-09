@@ -18,12 +18,141 @@ use crate::{
         ClipboardOp, FileManager, PendingPrompt, PromptKind, TELEGRAM_MAX_DOWNLOAD_BYTES,
         TELEGRAM_MAX_UPLOAD_BYTES, unique_dest_path,
     },
+    live::{LiveEvent, LiveMode, LiveStreamManager},
     power::{PowerManager, ScheduledKind},
     telemetry,
     ui::{
         self, CaptureAction, CaptureCallback, FmCallback, NavTarget, Origin, PowerCallback, Screen,
     },
 };
+use tokio::sync::{Mutex as TokioMutex, watch};
+
+/// Tracks open `/capture` menus and the active live-stream card so state changes sync everywhere.
+#[derive(Clone, Default)]
+pub struct CaptureUiTracker {
+    inner: Arc<TokioMutex<CaptureUiState>>,
+}
+
+#[derive(Default)]
+struct CaptureUiState {
+    menus: Vec<(ChatId, MessageId, Origin)>,
+    live_card: Option<(ChatId, MessageId)>,
+}
+
+impl CaptureUiTracker {
+    pub async fn register_menu(&self, chat_id: ChatId, msg_id: MessageId, origin: Origin) {
+        let mut state = self.inner.lock().await;
+        state
+            .menus
+            .retain(|(c, m, _)| !(*c == chat_id && *m == msg_id));
+        state.menus.push((chat_id, msg_id, origin));
+        if state.menus.len() > 6 {
+            let extra = state.menus.len() - 6;
+            state.menus.drain(..extra);
+        }
+    }
+
+    pub async fn unregister_menu(&self, chat_id: ChatId, msg_id: MessageId) {
+        let mut state = self.inner.lock().await;
+        state
+            .menus
+            .retain(|(c, m, _)| !(*c == chat_id && *m == msg_id));
+    }
+
+    pub async fn set_live_card(&self, card: Option<(ChatId, MessageId)>) {
+        let mut state = self.inner.lock().await;
+        state.live_card = card;
+    }
+
+    pub async fn take_live_card(&self) -> Option<(ChatId, MessageId)> {
+        let mut state = self.inner.lock().await;
+        state.live_card.take()
+    }
+
+    pub async fn snapshot_menus(&self) -> Vec<(ChatId, MessageId, Origin)> {
+        self.inner.lock().await.menus.clone()
+    }
+}
+
+/// Spawn background listeners that keep `/capture` UI synced on auto-finished recordings & live events.
+pub fn spawn_capture_sync_tasks(
+    bot: Bot,
+    cfg: Arc<Config>,
+    capture: CaptureManager,
+    live: LiveStreamManager,
+    ui_tracker: CaptureUiTracker,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let bot_live = bot.clone();
+    let cfg_live = Arc::clone(&cfg);
+    let cap_live = capture.clone();
+    let live_mgr = live.clone();
+    let tracker_live = ui_tracker.clone();
+    let mut shut_live = shutdown_rx.clone();
+
+    tokio::spawn(async move {
+        let Some(mut rx) = live_mgr.take_event_receiver().await else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = shut_live.changed() => {
+                    if *shut_live.borrow() { break; }
+                }
+                ev = rx.recv() => {
+                    let Some(LiveEvent::Stopped { mode, elapsed_secs, reason }) = ev else {
+                        break;
+                    };
+                    sync_after_live_stop(
+                        &bot_live,
+                        &cfg_live.bot_name,
+                        &cap_live,
+                        &live_mgr,
+                        &tracker_live,
+                        Some((mode, elapsed_secs, Some(reason.as_str()))),
+                        None,
+                    )
+                    .await;
+                    let _ = send_html(
+                        &bot_live,
+                        cfg_live.owner_chat_id,
+                        ui::render_live_stopped_message(
+                            &cfg_live.bot_name,
+                            Some((mode, elapsed_secs, Some(reason.as_str()))),
+                        ),
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let Some(mut rx) = capture.take_auto_finished_receiver().await else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() { break; }
+                }
+                rec = rx.recv() => {
+                    let Some((kind, active)) = rec else {
+                        break;
+                    };
+                    sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
+                    let b = bot.clone();
+                    let name = cfg.bot_name.clone();
+                    let chat_id = cfg.owner_chat_id;
+                    tokio::spawn(async move {
+                        finalize_and_upload(b, chat_id, name, kind, active).await;
+                    });
+                }
+            }
+        }
+    });
+}
 
 /// Supported slash commands registered with Telegram's command menu.
 /// Add new custom commands here to extend the bot.
@@ -74,12 +203,15 @@ pub fn build_handler() -> UpdateHandler<teloxide::RequestError> {
         .branch(callback_handler)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     bot: Bot,
     msg: Message,
     cmd: Command,
     cfg: Arc<Config>,
     capture: CaptureManager,
+    live: LiveStreamManager,
+    ui_tracker: CaptureUiTracker,
     fm: FileManager,
     power: PowerManager,
 ) -> ResponseResult<()> {
@@ -97,8 +229,13 @@ async fn handle_command(
     };
 
     let target = NavTarget::new(Origin::Start, screen);
-    let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &fm, &power).await;
-    send_html(&bot, msg.chat.id, text, Some(keyboard)).await?;
+    let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &live, &fm, &power).await;
+    let sent = send_html(&bot, msg.chat.id, text, Some(keyboard)).await?;
+    if screen == Screen::Capture {
+        ui_tracker
+            .register_menu(sent.chat.id, sent.id, target.origin)
+            .await;
+    }
     Ok(())
 }
 
@@ -365,11 +502,14 @@ fn extract_telegram_media(msg: &Message) -> Option<(teloxide::types::FileId, u32
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_callback(
     bot: Bot,
     q: CallbackQuery,
     cfg: Arc<Config>,
     capture: CaptureManager,
+    live: LiveStreamManager,
+    ui_tracker: CaptureUiTracker,
     fm: FileManager,
     power: PowerManager,
 ) -> ResponseResult<()> {
@@ -380,17 +520,25 @@ async fn handle_callback(
 
     if let Some(target) = NavTarget::from_callback_data(data) {
         let _ = fm.take_pending().await;
-        let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &fm, &power).await;
+        let (text, keyboard) =
+            render_target(target, &cfg.bot_name, &capture, &live, &fm, &power).await;
         bot.answer_callback_query(q.id.clone()).await?;
         if let Some(msg) = q.regular_message() {
             edit_html_message(&bot, msg.chat.id, msg.id, text, keyboard).await?;
+            if target.screen == Screen::Capture {
+                ui_tracker
+                    .register_menu(msg.chat.id, msg.id, target.origin)
+                    .await;
+            } else {
+                ui_tracker.unregister_menu(msg.chat.id, msg.id).await;
+            }
         }
         return Ok(());
     }
 
     if let Some(cap_cb) = CaptureCallback::from_callback_data(data) {
         let _ = fm.take_pending().await;
-        return handle_capture_callback(bot, q, cfg, capture, cap_cb).await;
+        return handle_capture_callback(bot, q, cfg, capture, live, ui_tracker, cap_cb).await;
     }
 
     if let Some(fm_cb) = FmCallback::from_callback_data(data) {
@@ -1071,12 +1219,22 @@ async fn handle_capture_callback(
     q: CallbackQuery,
     cfg: Arc<Config>,
     capture: CaptureManager,
+    live: LiveStreamManager,
+    ui_tracker: CaptureUiTracker,
     cb: CaptureCallback,
 ) -> ResponseResult<()> {
     let chat_id = q
         .regular_message()
         .map(|m| m.chat.id)
         .unwrap_or(cfg.owner_chat_id);
+
+    if let Some(msg) = q.regular_message()
+        && msg.text().is_some_and(|t| t.contains("Capture Toolkit"))
+    {
+        ui_tracker
+            .register_menu(msg.chat.id, msg.id, cb.origin)
+            .await;
+    }
 
     match cb.action {
         CaptureAction::Screenshot => {
@@ -1172,14 +1330,14 @@ async fn handle_capture_callback(
                     bot.answer_callback_query(q.id.clone())
                         .text("Recording started")
                         .await?;
-                    refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+                    sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
                 }
                 Err(err) => {
                     bot.answer_callback_query(q.id.clone())
                         .text(truncate_callback_alert(&err))
                         .show_alert(true)
                         .await?;
-                    refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+                    sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
                 }
             }
         }
@@ -1194,18 +1352,87 @@ async fn handle_capture_callback(
                 bot.answer_callback_query(q.id.clone())
                     .text("Already stopped")
                     .await?;
-                refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+                sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
                 return Ok(());
             };
 
             bot.answer_callback_query(q.id.clone())
                 .text("Finalizing & uploading...")
                 .await?;
-            refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+            sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
 
             tokio::spawn(async move {
                 finalize_and_upload(bot, chat_id, cfg.bot_name.clone(), kind, active).await;
             });
+        }
+        CaptureAction::LiveCamOnly
+        | CaptureAction::LiveCamAudio
+        | CaptureAction::LiveMicOnly
+        | CaptureAction::LiveTgRtmp => {
+            let mode = match cb.action {
+                CaptureAction::LiveCamOnly => LiveMode::WebcamOnly,
+                CaptureAction::LiveCamAudio => LiveMode::WebcamWithAudio,
+                CaptureAction::LiveMicOnly => LiveMode::MicOnly,
+                _ => LiveMode::TelegramRtmp,
+            };
+            bot.answer_callback_query(q.id.clone())
+                .text("Starting live stream...")
+                .await?;
+
+            tokio::spawn(async move {
+                match live.start_stream(mode).await {
+                    Ok(status) => {
+                        let (msg_text, msg_kb) =
+                            ui::render_live_started_message(&cfg.bot_name, &status);
+                        if let Ok(sent) = send_html(&bot, chat_id, msg_text, Some(msg_kb)).await {
+                            ui_tracker
+                                .set_live_card(Some((sent.chat.id, sent.id)))
+                                .await;
+                        }
+                        sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
+                    }
+                    Err(err) => {
+                        let _ = send_html(
+                            &bot,
+                            chat_id,
+                            format!(
+                                "❌ Live stream failed: <code>{}</code>",
+                                ui::escape_html(&err)
+                            ),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+        CaptureAction::LiveStop => {
+            let stopped = live.stop_stream().await;
+            let toast = match stopped {
+                Some((mode, secs)) => format!(
+                    "Stopped {} ({})",
+                    mode.short_label(),
+                    telemetry::format_duration(secs)
+                ),
+                None => "No active live stream".to_string(),
+            };
+            bot.answer_callback_query(q.id.clone()).text(&toast).await?;
+
+            let clicked_card = q
+                .regular_message()
+                .filter(|m| !m.text().is_some_and(|t| t.contains("Capture Toolkit")))
+                .map(|m| (m.chat.id, m.id));
+
+            sync_after_live_stop(
+                &bot,
+                &cfg.bot_name,
+                &capture,
+                &live,
+                &ui_tracker,
+                stopped.map(|(m, s)| (m, s, None)),
+                clicked_card,
+            )
+            .await;
         }
     }
 
@@ -1297,20 +1524,69 @@ async fn finalize_and_upload(
     }
 }
 
-async fn refresh_capture_menu(
+async fn sync_capture_menus(
     bot: &Bot,
-    q: &CallbackQuery,
     bot_name: &str,
     capture: &CaptureManager,
-    origin: Origin,
-) -> ResponseResult<()> {
-    if let Some(msg) = q.regular_message() {
-        let status = capture.status().await;
-        let text = ui::render_capture_menu(bot_name, &status);
-        let kb = ui::capture_keyboard(origin, &status);
-        edit_html_message(bot, msg.chat.id, msg.id, text, kb).await?;
+    live: &LiveStreamManager,
+    ui_tracker: &CaptureUiTracker,
+) {
+    let menus = ui_tracker.snapshot_menus().await;
+    if menus.is_empty() {
+        return;
     }
-    Ok(())
+    let status = capture.status().await;
+    let live_status = live.status().await;
+    let rtmp_cfg = live.rtmp_configured();
+    let text = ui::render_capture_menu(bot_name, &status, live_status.as_ref());
+
+    for (chat_id, msg_id, origin) in menus {
+        let kb = ui::capture_keyboard(origin, &status, live_status.as_ref(), rtmp_cfg);
+        if let Err(err) = edit_html_message(bot, chat_id, msg_id, text.clone(), kb).await {
+            let err_str = err.to_string();
+            if err_str.contains("message to edit not found")
+                || err_str.contains("message can't be edited")
+            {
+                ui_tracker.unregister_menu(chat_id, msg_id).await;
+            }
+        }
+    }
+}
+
+async fn sync_after_live_stop(
+    bot: &Bot,
+    bot_name: &str,
+    capture: &CaptureManager,
+    live: &LiveStreamManager,
+    ui_tracker: &CaptureUiTracker,
+    stopped: Option<(LiveMode, u64, Option<&str>)>,
+    clicked_card: Option<(ChatId, MessageId)>,
+) {
+    let done_text = ui::render_live_stopped_message(bot_name, stopped);
+    let tracked_card = ui_tracker.take_live_card().await;
+    if let Some(card) = tracked_card {
+        let _ = edit_html_message(
+            bot,
+            card.0,
+            card.1,
+            done_text.clone(),
+            InlineKeyboardMarkup::default(),
+        )
+        .await;
+    }
+    if let Some(clicked) = clicked_card
+        && Some(clicked) != tracked_card
+    {
+        let _ = edit_html_message(
+            bot,
+            clicked.0,
+            clicked.1,
+            done_text,
+            InlineKeyboardMarkup::default(),
+        )
+        .await;
+    }
+    sync_capture_menus(bot, bot_name, capture, live, ui_tracker).await;
 }
 
 async fn edit_html_message(
@@ -1340,6 +1616,7 @@ async fn render_target(
     target: NavTarget,
     bot_name: &str,
     capture: &CaptureManager,
+    live: &LiveStreamManager,
     fm: &FileManager,
     power: &PowerManager,
 ) -> (String, InlineKeyboardMarkup) {
@@ -1381,9 +1658,15 @@ async fn render_target(
         }
         (origin, Screen::Capture) => {
             let status = capture.status().await;
+            let live_status = live.status().await;
             (
-                ui::render_capture_menu(bot_name, &status),
-                ui::capture_keyboard(origin, &status),
+                ui::render_capture_menu(bot_name, &status, live_status.as_ref()),
+                ui::capture_keyboard(
+                    origin,
+                    &status,
+                    live_status.as_ref(),
+                    live.rtmp_configured(),
+                ),
             )
         }
         (_, Screen::Files) => match fm.list_current().await {
@@ -1661,5 +1944,29 @@ fn disabled_link_preview() -> LinkPreviewOptions {
         prefer_small_media: false,
         prefer_large_media: false,
         show_above_text: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_ui_tracker_deduplicates_and_bounds_menus() {
+        let tracker = CaptureUiTracker::default();
+        let chat = ChatId(100);
+        for i in 1..=8 {
+            tracker.register_menu(chat, MessageId(i), Origin::Start).await;
+        }
+        let menus = tracker.snapshot_menus().await;
+        assert_eq!(menus.len(), 6);
+        assert_eq!(menus[0].1, MessageId(3));
+
+        tracker.unregister_menu(chat, MessageId(5)).await;
+        assert_eq!(tracker.snapshot_menus().await.len(), 5);
+
+        tracker.set_live_card(Some((chat, MessageId(99)))).await;
+        assert_eq!(tracker.take_live_card().await, Some((chat, MessageId(99))));
+        assert_eq!(tracker.take_live_card().await, None);
     }
 }

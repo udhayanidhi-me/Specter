@@ -38,4 +38,8 @@ systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"
 
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  ufw allow in on tailscale0 to any port 8765 proto tcp >/dev/null || true
+fi
+
 echo "Done. Check logs with: journalctl -u ${SERVICE_NAME} -f"

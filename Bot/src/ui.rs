@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
 use chrono::Local;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo};
+use url::Url;
 
 use crate::{
     capture::CaptureStatus,
     filemanager::{ClipboardOp, DirListing, PathDetails, PromptKind, TextPreview},
+    live::{LiveMode, LiveStatus},
     power::PowerStatus,
     telemetry::{
         SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes,
@@ -272,6 +274,11 @@ pub enum CaptureAction {
     WebcamStop,
     MicStart,
     MicStop,
+    LiveCamOnly,
+    LiveCamAudio,
+    LiveMicOnly,
+    LiveTgRtmp,
+    LiveStop,
 }
 
 impl CaptureAction {
@@ -285,6 +292,11 @@ impl CaptureAction {
             Self::WebcamStop => "wrx",
             Self::MicStart => "mrs",
             Self::MicStop => "mrx",
+            Self::LiveCamOnly => "lc",
+            Self::LiveCamAudio => "la",
+            Self::LiveMicOnly => "lm",
+            Self::LiveTgRtmp => "lt",
+            Self::LiveStop => "lx",
         }
     }
 
@@ -298,6 +310,11 @@ impl CaptureAction {
             "wrx" => Some(Self::WebcamStop),
             "mrs" => Some(Self::MicStart),
             "mrx" => Some(Self::MicStop),
+            "lc" => Some(Self::LiveCamOnly),
+            "la" => Some(Self::LiveCamAudio),
+            "lm" => Some(Self::LiveMicOnly),
+            "lt" => Some(Self::LiveTgRtmp),
+            "lx" => Some(Self::LiveStop),
             _ => None,
         }
     }
@@ -463,7 +480,7 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
                 ),
             ]])
         }
-        (_, Screen::Capture) => capture_keyboard(origin, &CaptureStatus::default()),
+        (_, Screen::Capture) => capture_keyboard(origin, &CaptureStatus::default(), None, false),
         (_, Screen::Files) => InlineKeyboardMarkup::new(vec![vec![
             InlineKeyboardButton::callback("🔄 Open Files", FmCallback::Refresh.to_callback_data()),
             InlineKeyboardButton::callback(
@@ -1138,8 +1155,13 @@ fn format_compact_size(bytes: u64) -> String {
     }
 }
 
-/// Build the dynamic `/capture` toolkit keyboard reflecting active Start/Stop states.
-pub fn capture_keyboard(origin: Origin, status: &CaptureStatus) -> InlineKeyboardMarkup {
+/// Build the dynamic `/capture` toolkit keyboard reflecting active recordings and live streams.
+pub fn capture_keyboard(
+    origin: Origin,
+    status: &CaptureStatus,
+    live: Option<&LiveStatus>,
+    rtmp_configured: bool,
+) -> InlineKeyboardMarkup {
     let screen_btn = match status.screen_elapsed_secs {
         Some(secs) => InlineKeyboardButton::callback(
             format!("⏹️ Stop Screen Rec ({})", format_duration(secs)),
@@ -1173,7 +1195,7 @@ pub fn capture_keyboard(origin: Origin, status: &CaptureStatus) -> InlineKeyboar
         ),
     };
 
-    InlineKeyboardMarkup::new(vec![
+    let mut rows = vec![
         vec![
             InlineKeyboardButton::callback(
                 "🖥️ Screenshot",
@@ -1187,26 +1209,158 @@ pub fn capture_keyboard(origin: Origin, status: &CaptureStatus) -> InlineKeyboar
         vec![screen_btn],
         vec![webcam_btn],
         vec![mic_btn],
-        vec![
+    ];
+
+    if let Some(active_live) = live {
+        if let Some(raw_url) = &active_live.url
+            && let Ok(parsed) = Url::parse(raw_url)
+        {
+            let mut url_row = vec![InlineKeyboardButton::url(
+                "🔗 Open Live Stream",
+                parsed.clone(),
+            )];
+            if raw_url.starts_with("https://") {
+                url_row.push(InlineKeyboardButton::web_app(
+                    "📱 Open in Telegram",
+                    WebAppInfo { url: parsed },
+                ));
+            }
+            rows.push(url_row);
+        }
+        rows.push(vec![InlineKeyboardButton::callback(
+            format!(
+                "⏹️ Stop Live {} ({})",
+                active_live.mode.short_label(),
+                format_duration(active_live.elapsed_secs)
+            ),
+            CaptureCallback::new(origin, CaptureAction::LiveStop).to_callback_data(),
+        )]);
+    } else {
+        rows.push(vec![
             InlineKeyboardButton::callback(
-                "🔄 Refresh",
-                NavTarget::new(origin, Screen::Capture).to_callback_data(),
+                "🔴 Live Cam",
+                CaptureCallback::new(origin, CaptureAction::LiveCamOnly).to_callback_data(),
             ),
             InlineKeyboardButton::callback(
-                "⬅️ Back",
-                NavTarget::new(origin, Screen::Home).to_callback_data(),
+                "🎙️ Live Mic",
+                CaptureCallback::new(origin, CaptureAction::LiveMicOnly).to_callback_data(),
             ),
-        ],
-    ])
+        ]);
+        let mut live_row2 = vec![InlineKeyboardButton::callback(
+            "📹 Live Cam + Mic",
+            CaptureCallback::new(origin, CaptureAction::LiveCamAudio).to_callback_data(),
+        )];
+        if rtmp_configured {
+            live_row2.push(InlineKeyboardButton::callback(
+                "📡 Live on TG",
+                CaptureCallback::new(origin, CaptureAction::LiveTgRtmp).to_callback_data(),
+            ));
+        }
+        rows.push(live_row2);
+    }
+
+    rows.push(vec![
+        InlineKeyboardButton::callback(
+            "🔄 Refresh",
+            NavTarget::new(origin, Screen::Capture).to_callback_data(),
+        ),
+        InlineKeyboardButton::callback(
+            "⬅️ Back",
+            NavTarget::new(origin, Screen::Home).to_callback_data(),
+        ),
+    ]);
+
+    InlineKeyboardMarkup::new(rows)
 }
 
-/// Render the `/capture` toolkit message showing active recording states.
-pub fn render_capture_menu(bot_name: &str, status: &CaptureStatus) -> String {
+/// Build the compact message & keyboard sent when a live stream starts.
+pub fn render_live_started_message(bot_name: &str, live: &LiveStatus) -> (String, InlineKeyboardMarkup) {
+    let mut rows = Vec::new();
+    let url_line = match &live.url {
+        Some(raw_url) => {
+            if let Ok(parsed) = Url::parse(raw_url) {
+                let mut url_row = vec![InlineKeyboardButton::url(
+                    "🔗 Open Live Stream",
+                    parsed.clone(),
+                )];
+                if raw_url.starts_with("https://") {
+                    url_row.push(InlineKeyboardButton::web_app(
+                        "📱 Open in Telegram",
+                        WebAppInfo { url: parsed },
+                    ));
+                }
+                rows.push(url_row);
+            }
+            format!("\n<b>URL:</b> <code>{}</code>", escape_html(raw_url))
+        }
+        None => "\n<b>Target:</b> Telegram Channel Live (RTMP)".to_string(),
+    };
+    rows.push(vec![InlineKeyboardButton::callback(
+        "⏹️ Stop Live Stream",
+        CaptureCallback::new(Origin::Start, CaptureAction::LiveStop).to_callback_data(),
+    )]);
+
+    let text = format!(
+        "🔴 <b>{} — Live Stream Active</b>\n\n\
+        <blockquote>\
+        <b>Mode:</b> {}\n\
+        <b>Auto-stop:</b> <code>{}</code>{}\
+        </blockquote>",
+        escape_html(bot_name),
+        escape_html(live.mode.label()),
+        escape_html(&format_duration(live.max_secs)),
+        url_line,
+    );
+
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+/// Render the updated card text when a live stream stops.
+pub fn render_live_stopped_message(
+    bot_name: &str,
+    stopped: Option<(LiveMode, u64, Option<&str>)>,
+) -> String {
+    match stopped {
+        Some((mode, secs, reason)) => {
+            let reason_line = reason
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("\n<b>Reason:</b> {}", escape_html(r)))
+                .unwrap_or_default();
+            format!(
+                "⏹️ <b>{} — Live Stream Stopped</b>\n\n\
+                <blockquote><b>Mode:</b> {}\n<b>Duration:</b> <code>{}</code>{}</blockquote>",
+                escape_html(bot_name),
+                escape_html(mode.label()),
+                escape_html(&format_duration(secs)),
+                reason_line,
+            )
+        }
+        None => format!(
+            "⏹️ <b>{} — Live Stream Already Stopped</b>",
+            escape_html(bot_name)
+        ),
+    }
+}
+
+/// Render the `/capture` toolkit message showing active recording and live stream states.
+pub fn render_capture_menu(
+    bot_name: &str,
+    status: &CaptureStatus,
+    live: Option<&LiveStatus>,
+) -> String {
     let now_str = Local::now().format("%d %b %Y, %I:%M:%S %p").to_string();
     let format_state = |elapsed: Option<u64>| match elapsed {
         Some(secs) => format!(
             "🔴 Recording · <code>{}</code>",
             escape_html(&format_duration(secs))
+        ),
+        None => "Idle".to_string(),
+    };
+    let live_state = match live {
+        Some(s) => format!(
+            "🔴 {} · <code>{}</code>",
+            escape_html(s.mode.short_label()),
+            escape_html(&format_duration(s.elapsed_secs))
         ),
         None => "Idle".to_string(),
     };
@@ -1217,13 +1371,15 @@ pub fn render_capture_menu(bot_name: &str, status: &CaptureStatus) -> String {
         <blockquote>\
         <b>Screen Rec:</b> {}\n\
         <b>Webcam Rec:</b> {}\n\
-        <b>Mic Audio:</b> {}\
+        <b>Mic Audio:</b> {}\n\
+        <b>Live Stream:</b> {}\
         </blockquote>",
         escape_html(bot_name),
         escape_html(&now_str),
         format_state(status.screen_elapsed_secs),
         format_state(status.webcam_elapsed_secs),
         format_state(status.mic_elapsed_secs),
+        live_state,
     )
 }
 
@@ -1612,6 +1768,7 @@ fn percentage(used: u64, total: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::LiveMode;
     use crate::telemetry::HwmonEntry;
     use chrono::Local;
 
@@ -1696,11 +1853,21 @@ mod tests {
 
     #[test]
     fn capture_callback_roundtrips_and_toggles_start_stop() {
-        let cb = CaptureCallback::new(Origin::Start, CaptureAction::ScreenStart);
-        let data = cb.to_callback_data();
-        assert_eq!(CaptureCallback::from_callback_data(&data), Some(cb));
+        for action in [
+            CaptureAction::ScreenStart,
+            CaptureAction::LiveCamOnly,
+            CaptureAction::LiveCamAudio,
+            CaptureAction::LiveMicOnly,
+            CaptureAction::LiveTgRtmp,
+            CaptureAction::LiveStop,
+        ] {
+            let cb = CaptureCallback::new(Origin::Start, action);
+            let data = cb.to_callback_data();
+            assert!(data.len() <= 64);
+            assert_eq!(CaptureCallback::from_callback_data(&data), Some(cb));
+        }
 
-        let idle_kb = capture_keyboard(Origin::Start, &CaptureStatus::default());
+        let idle_kb = capture_keyboard(Origin::Start, &CaptureStatus::default(), None, true);
         let idle_labels: Vec<_> = idle_kb
             .inline_keyboard
             .iter()
@@ -1708,8 +1875,17 @@ mod tests {
             .map(|b| b.text.as_str())
             .collect();
         assert!(idle_labels.contains(&"🎥 Start Screen Rec"));
+        assert!(idle_labels.contains(&"🔴 Live Cam"));
+        assert!(idle_labels.contains(&"🎙️ Live Mic"));
+        assert!(idle_labels.contains(&"📡 Live on TG"));
         assert!(idle_labels.contains(&"⬅️ Back"));
 
+        let live_status = LiveStatus {
+            mode: LiveMode::WebcamOnly,
+            elapsed_secs: 7,
+            max_secs: 1800,
+            url: Some("http://100.125.4.7:8765/s/deadbeef".to_string()),
+        };
         let active_kb = capture_keyboard(
             Origin::Start,
             &CaptureStatus {
@@ -1717,6 +1893,8 @@ mod tests {
                 webcam_elapsed_secs: None,
                 mic_elapsed_secs: None,
             },
+            Some(&live_status),
+            false,
         );
         let active_labels: Vec<_> = active_kb
             .inline_keyboard
@@ -1725,6 +1903,8 @@ mod tests {
             .map(|b| b.text.as_str())
             .collect();
         assert!(active_labels.iter().any(|l| l.contains("Stop Screen Rec")));
+        assert!(active_labels.contains(&"🔗 Open Live Stream"));
+        assert!(active_labels.iter().any(|l| l.contains("Stop Live Webcam")));
     }
 
     #[test]

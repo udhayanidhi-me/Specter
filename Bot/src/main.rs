@@ -3,6 +3,7 @@ mod camera;
 mod capture;
 mod config;
 mod filemanager;
+mod live;
 mod power;
 mod telemetry;
 mod ui;
@@ -18,8 +19,13 @@ use tokio::{
 };
 
 use crate::{
-    bot::Command, camera::CameraCapture, capture::CaptureManager, config::Config,
-    filemanager::FileManager, power::PowerManager,
+    bot::{CaptureUiTracker, Command},
+    camera::CameraCapture,
+    capture::CaptureManager,
+    config::Config,
+    filemanager::FileManager,
+    live::LiveStreamManager,
+    power::PowerManager,
 };
 
 #[tokio::main]
@@ -44,6 +50,8 @@ async fn main() {
 
     let camera = CameraCapture::new(cfg.camera_device.clone(), cfg.camera_resolution.clone());
     let capture_mgr = CaptureManager::new(Arc::clone(&cfg), camera.clone());
+    let live_mgr = LiveStreamManager::new(Arc::clone(&cfg), camera.clone());
+    let ui_tracker = CaptureUiTracker::default();
     let file_mgr = FileManager::new(cfg.file_manager_home.clone());
     let power_mgr = PowerManager::new(Arc::clone(&cfg));
 
@@ -51,6 +59,8 @@ async fn main() {
         .dependencies(dptree::deps![
             Arc::clone(&cfg),
             capture_mgr.clone(),
+            live_mgr.clone(),
+            ui_tracker.clone(),
             file_mgr,
             power_mgr.clone()
         ])
@@ -61,7 +71,17 @@ async fn main() {
     let signal_bot = tg_bot.clone();
     let signal_cfg = Arc::clone(&cfg);
     let signal_capture = capture_mgr.clone();
+    let signal_live = live_mgr.clone();
     let signal_power = power_mgr.clone();
+
+    bot::spawn_capture_sync_tasks(
+        tg_bot.clone(),
+        Arc::clone(&cfg),
+        capture_mgr.clone(),
+        live_mgr.clone(),
+        ui_tracker,
+        shutdown_rx.clone(),
+    );
 
     let watcher_task = tokio::spawn(watcher::run_gdm_watcher(
         tg_bot.clone(),
@@ -75,6 +95,7 @@ async fn main() {
         log::info!("Received {signal_name}; sending offline notification...");
         let _ = shutdown_tx.send(true);
         signal_capture.stop_all().await;
+        signal_live.stop_all().await;
         signal_power.stop_all().await;
 
         let reason = telemetry::detect_shutdown_reason();

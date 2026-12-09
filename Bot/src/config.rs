@@ -16,6 +16,10 @@ pub struct Config {
     pub pulse_runtime_dir: String,
     pub max_recording_secs: u64,
     pub file_manager_home: PathBuf,
+    pub live_bind_addr: String,
+    pub live_public_base_url: Option<String>,
+    pub live_max_secs: u64,
+    pub telegram_rtmp_url: Option<String>,
 }
 
 impl Config {
@@ -97,6 +101,28 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/home/neo"));
 
+        let live_bind_addr = env::var("LIVE_BIND_ADDR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "0.0.0.0:8765".to_string());
+
+        let live_public_base_url = env::var("LIVE_PUBLIC_BASE_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
+
+        let live_max_secs = env::var("LIVE_MAX_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1800);
+
+        let telegram_rtmp_url = env::var("TELEGRAM_RTMP_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             bot_token,
             owner_chat_id: ChatId(owner_id),
@@ -110,6 +136,10 @@ impl Config {
             pulse_runtime_dir,
             max_recording_secs,
             file_manager_home,
+            live_bind_addr,
+            live_public_base_url,
+            live_max_secs,
+            telegram_rtmp_url,
         })
     }
 }
