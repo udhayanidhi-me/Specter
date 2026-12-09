@@ -1,0 +1,26 @@
+[Unit]
+Description=Specter - ArchWatcher Telegram System Monitor Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=neo
+Group=neo
+EnvironmentFile=/etc/specter-archwatcher/bot.env
+ExecStart=/usr/local/bin/specter-archwatcher
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+# Hardening (read-only host access; bot never needs foreground or disk writes)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
