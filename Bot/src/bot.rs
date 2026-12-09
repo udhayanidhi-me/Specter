@@ -9,7 +9,7 @@ use teloxide::{
 };
 
 use crate::{
-    capture::{CaptureManager, RecordingKind},
+    capture::{ActiveRecording, CaptureManager, RecordingKind},
     config::Config,
     telemetry,
     ui::{self, CaptureAction, CaptureCallback, NavTarget, Origin, Screen},
@@ -124,71 +124,82 @@ async fn handle_capture_callback(
             bot.answer_callback_query(q.id.clone())
                 .text("Capturing screenshot...")
                 .await?;
-            let _ = bot.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
-            match capture.capture_screenshot().await {
-                Ok(jpeg) => {
-                    let fname = format!("screenshot_{}.jpg", Local::now().format("%Y%m%d_%H%M%S"));
-                    let caption = format!(
-                        "🖥️ <b>{} — Screenshot</b>\n<code>{}</code>",
-                        ui::escape_html(&cfg.bot_name),
-                        Local::now().format("%d %b %Y, %I:%M:%S %p")
-                    );
-                    send_photo_html(
-                        &bot,
-                        chat_id,
-                        InputFile::memory(jpeg).file_name(fname),
-                        caption,
-                    )
-                    .await?;
+            tokio::spawn(async move {
+                let _ = bot.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
+                match capture.capture_screenshot().await {
+                    Ok(jpeg) => {
+                        let fname =
+                            format!("screenshot_{}.jpg", Local::now().format("%Y%m%d_%H%M%S"));
+                        let caption = format!(
+                            "🖥️ <b>{} — Screenshot</b>\n<code>{}</code>",
+                            ui::escape_html(&cfg.bot_name),
+                            Local::now().format("%d %b %Y, %I:%M:%S %p")
+                        );
+                        if let Err(err) = send_photo_html(
+                            &bot,
+                            chat_id,
+                            InputFile::memory(jpeg).file_name(fname),
+                            caption,
+                        )
+                        .await
+                        {
+                            log::error!("Failed sending screenshot: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        let _ = send_html(
+                            &bot,
+                            chat_id,
+                            format!(
+                                "❌ Screenshot failed: <code>{}</code>",
+                                ui::escape_html(&err)
+                            ),
+                            None,
+                        )
+                        .await;
+                    }
                 }
-                Err(err) => {
-                    send_html(
-                        &bot,
-                        chat_id,
-                        format!(
-                            "❌ Screenshot failed: <code>{}</code>",
-                            ui::escape_html(&err)
-                        ),
-                        None,
-                    )
-                    .await?;
-                }
-            }
+            });
         }
         CaptureAction::WebcamPic => {
             bot.answer_callback_query(q.id.clone())
                 .text("Capturing webcam photo...")
                 .await?;
-            let _ = bot.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
-            match capture.camera().capture_jpeg().await {
-                Ok(jpeg) => {
-                    let fname = format!("webcam_{}.jpg", Local::now().format("%Y%m%d_%H%M%S"));
-                    let caption = format!(
-                        "📸 <b>{} — Webcam Snap</b>\n<code>{}</code>",
-                        ui::escape_html(&cfg.bot_name),
-                        Local::now().format("%d %b %Y, %I:%M:%S %p")
-                    );
-                    send_photo_html(
-                        &bot,
-                        chat_id,
-                        InputFile::memory(jpeg).file_name(fname),
-                        caption,
-                    )
-                    .await?;
+            tokio::spawn(async move {
+                let _ = bot.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
+                match capture.camera().capture_jpeg().await {
+                    Ok(jpeg) => {
+                        let fname = format!("webcam_{}.jpg", Local::now().format("%Y%m%d_%H%M%S"));
+                        let caption = format!(
+                            "📸 <b>{} — Webcam Snap</b>\n<code>{}</code>",
+                            ui::escape_html(&cfg.bot_name),
+                            Local::now().format("%d %b %Y, %I:%M:%S %p")
+                        );
+                        if let Err(err) = send_photo_html(
+                            &bot,
+                            chat_id,
+                            InputFile::memory(jpeg).file_name(fname),
+                            caption,
+                        )
+                        .await
+                        {
+                            log::error!("Failed sending webcam snap: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        let _ = send_html(
+                            &bot,
+                            chat_id,
+                            format!(
+                                "❌ Webcam snap failed: <code>{}</code>",
+                                ui::escape_html(&err)
+                            ),
+                            None,
+                        )
+                        .await;
+                    }
                 }
-                Err(err) => {
-                    send_html(
-                        &bot,
-                        chat_id,
-                        format!(
-                            "❌ Webcam snap failed: <code>{}</code>",
-                            ui::escape_html(&err)
-                        ),
-                        None,
-                    )
-                    .await?;
-                }
-            }
+            });
         }
         CaptureAction::ScreenStart | CaptureAction::WebcamStart | CaptureAction::MicStart => {
             let kind = match cb.action {
@@ -209,6 +220,7 @@ async fn handle_capture_callback(
                         .text(truncate_callback_alert(&err))
                         .show_alert(true)
                         .await?;
+                    refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
                 }
             }
         }
@@ -219,80 +231,112 @@ async fn handle_capture_callback(
                 _ => RecordingKind::Mic,
             };
 
+            let Some(active) = capture.take_recording(kind).await else {
+                bot.answer_callback_query(q.id.clone())
+                    .text("Already stopped")
+                    .await?;
+                refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
+                return Ok(());
+            };
+
             bot.answer_callback_query(q.id.clone())
                 .text("Finalizing & uploading...")
                 .await?;
-
-            let stop_res = capture.stop_recording(kind).await;
             refresh_capture_menu(&bot, &q, &cfg.bot_name, &capture, cb.origin).await?;
 
-            match stop_res {
-                Ok(rec) => {
-                    let duration_u32 = u32::try_from(rec.duration_secs).unwrap_or(u32::MAX);
-                    let size_mb = rec.size_bytes as f64 / (1024.0 * 1024.0);
-                    match kind {
-                        RecordingKind::Screen | RecordingKind::Webcam => {
-                            let label = if kind == RecordingKind::Screen {
-                                "Screen Recording"
-                            } else {
-                                "Webcam Video"
-                            };
-                            let _ = bot.send_chat_action(chat_id, ChatAction::UploadVideo).await;
-                            let audio_tag = if rec.has_audio {
-                                "with audio"
-                            } else {
-                                "video only"
-                            };
-                            let caption = format!(
-                                "🎬 <b>{} — {}</b>\n<code>{}s · {:.1} MiB · {}</code>",
-                                ui::escape_html(&cfg.bot_name),
-                                label,
-                                rec.duration_secs,
-                                size_mb,
-                                audio_tag
-                            );
-                            bot.send_video(chat_id, InputFile::file(&rec.path))
-                                .duration(duration_u32)
-                                .supports_streaming(true)
-                                .caption(caption)
-                                .parse_mode(ParseMode::Html)
-                                .await?;
-                        }
-                        RecordingKind::Mic => {
-                            let _ = bot.send_chat_action(chat_id, ChatAction::UploadVoice).await;
-                            let caption = format!(
-                                "🎙️ <b>{} — Mic Audio</b>\n<code>{}s · {:.2} MiB</code>",
-                                ui::escape_html(&cfg.bot_name),
-                                rec.duration_secs,
-                                size_mb
-                            );
-                            bot.send_voice(chat_id, InputFile::file(&rec.path))
-                                .duration(duration_u32)
-                                .caption(caption)
-                                .parse_mode(ParseMode::Html)
-                                .await?;
-                        }
-                    }
-                    // `rec` drops here and removes the temp file after upload completes.
-                    drop(rec);
-                }
-                Err(err) => {
-                    send_html(
-                        &bot,
-                        chat_id,
-                        format!(
-                            "❌ Recording failed: <code>{}</code>",
-                            ui::escape_html(&err)
-                        ),
-                        None,
-                    )
-                    .await?;
-                }
-            }
+            tokio::spawn(async move {
+                finalize_and_upload(bot, chat_id, cfg.bot_name.clone(), kind, active).await;
+            });
         }
     }
 
     Ok(())
+}
+
+async fn finalize_and_upload(
+    bot: Bot,
+    chat_id: ChatId,
+    bot_name: String,
+    kind: RecordingKind,
+    active: ActiveRecording,
+) {
+    match CaptureManager::finalize_recording(active).await {
+        Ok(rec) => {
+            let duration_u32 = u32::try_from(rec.duration_secs).unwrap_or(u32::MAX);
+            let size_mb = rec.size_bytes as f64 / (1024.0 * 1024.0);
+            let send_res = match kind {
+                RecordingKind::Screen | RecordingKind::Webcam => {
+                    let label = if kind == RecordingKind::Screen {
+                        "Screen Recording"
+                    } else {
+                        "Webcam Video"
+                    };
+                    let _ = bot.send_chat_action(chat_id, ChatAction::UploadVideo).await;
+                    let audio_tag = if rec.has_audio {
+                        "with audio"
+                    } else {
+                        "video only"
+                    };
+                    let caption = format!(
+                        "🎬 <b>{} — {}</b>\n<code>{}s · {:.1} MiB · {}</code>",
+                        ui::escape_html(&bot_name),
+                        label,
+                        rec.duration_secs,
+                        size_mb,
+                        audio_tag
+                    );
+                    bot.send_video(chat_id, InputFile::file(&rec.path))
+                        .duration(duration_u32)
+                        .supports_streaming(true)
+                        .caption(caption)
+                        .parse_mode(ParseMode::Html)
+                        .await
+                }
+                RecordingKind::Mic => {
+                    let _ = bot.send_chat_action(chat_id, ChatAction::UploadVoice).await;
+                    let caption = format!(
+                        "🎙️ <b>{} — Mic Audio</b>\n<code>{}s · {:.2} MiB</code>",
+                        ui::escape_html(&bot_name),
+                        rec.duration_secs,
+                        size_mb
+                    );
+                    bot.send_voice(chat_id, InputFile::file(&rec.path))
+                        .duration(duration_u32)
+                        .caption(caption)
+                        .parse_mode(ParseMode::Html)
+                        .await
+                }
+            };
+            // Keep `rec` alive until upload completes, then drop to delete temp file.
+            if let Err(err) = send_res {
+                log::error!("Failed uploading {kind:?} recording: {err}");
+                let _ = send_html(
+                    &bot,
+                    chat_id,
+                    format!(
+                        "❌ Upload failed: <code>{}</code>",
+                        ui::escape_html(&err.to_string())
+                    ),
+                    None,
+                )
+                .await;
+            }
+            drop(rec);
+        }
+        Err(err) => {
+            log::error!("Failed finalizing {kind:?} recording: {err}");
+            let _ = send_html(
+                &bot,
+                chat_id,
+                format!(
+                    "❌ Recording failed: <code>{}</code>",
+                    ui::escape_html(&err)
+                ),
+                None,
+            )
+            .await;
+        }
+    }
 }
 
 async fn refresh_capture_menu(

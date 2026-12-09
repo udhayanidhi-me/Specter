@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -8,9 +9,10 @@ use std::{
 
 use chrono::Local;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{Mutex, OwnedMutexGuard},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
@@ -51,11 +53,13 @@ impl Drop for FinishedRecording {
     }
 }
 
-struct ActiveRecording {
+/// Active recording handle detached from the menu lock before finalizing.
+pub struct ActiveRecording {
     child: Child,
     output_path: PathBuf,
     started_at: Instant,
     has_audio: bool,
+    stderr_task: Option<JoinHandle<String>>,
     _cam_guard: Option<OwnedMutexGuard<()>>,
 }
 
@@ -109,6 +113,7 @@ impl CaptureManager {
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -183,7 +188,7 @@ impl CaptureManager {
         sleep(Duration::from_millis(250)).await;
         if let Ok(Some(status)) = active.child.try_wait() {
             let _ = fs::remove_file(&active.output_path);
-            let stderr = read_child_stderr(&mut active.child).await;
+            let stderr = collect_stderr(active.stderr_task.take()).await;
             return Err(if stderr.is_empty() {
                 format!("Recorder exited immediately with {status}")
             } else {
@@ -202,23 +207,24 @@ impl CaptureManager {
         Ok(())
     }
 
-    /// Stop an active recording gracefully so the container metadata is finalized.
-    pub async fn stop_recording(&self, kind: RecordingKind) -> Result<FinishedRecording, String> {
-        let active = {
-            let mut slots = self.slots.lock().await;
-            match kind {
-                RecordingKind::Screen => slots.screen.take(),
-                RecordingKind::Webcam => slots.webcam.take(),
-                RecordingKind::Mic => slots.mic.take(),
-            }
-        };
+    /// Detach an active recording slot immediately so the UI updates without waiting for finalization.
+    pub async fn take_recording(&self, kind: RecordingKind) -> Option<ActiveRecording> {
+        let mut slots = self.slots.lock().await;
+        match kind {
+            RecordingKind::Screen => slots.screen.take(),
+            RecordingKind::Webcam => slots.webcam.take(),
+            RecordingKind::Mic => slots.mic.take(),
+        }
+    }
 
-        let mut active = active.ok_or_else(|| format!("No active {kind:?} recording."))?;
+    /// Stop a detached recording gracefully via `SIGINT` so MP4/OGG headers finalize cleanly.
+    pub async fn finalize_recording(
+        mut active: ActiveRecording,
+    ) -> Result<FinishedRecording, String> {
         let duration_secs = active.started_at.elapsed().as_secs().max(1);
 
-        if let Some(mut stdin) = active.child.stdin.take() {
-            let _ = stdin.write_all(b"q\n").await;
-            let _ = stdin.flush().await;
+        if let Some(pid) = active.child.id() {
+            send_sigint(pid);
         }
 
         let wait_res = timeout(Duration::from_secs(10), active.child.wait()).await;
@@ -242,7 +248,7 @@ impl CaptureManager {
         let size_bytes = meta.len();
 
         if size_bytes == 0 {
-            let stderr = read_child_stderr(&mut active.child).await;
+            let stderr = collect_stderr(active.stderr_task.take()).await;
             let _ = fs::remove_file(&active.output_path);
             return Err(if stderr.is_empty() {
                 "Recorded file was empty.".to_string()
@@ -286,7 +292,8 @@ impl CaptureManager {
         let max_secs = self.cfg.max_recording_secs.to_string();
 
         let mut cmd = Command::new("ffmpeg");
-        cmd.arg("-y")
+        cmd.arg("-nostdin")
+            .arg("-y")
             .args(["-hide_banner", "-loglevel", "error"])
             .args([
                 "-device",
@@ -321,19 +328,21 @@ impl CaptureManager {
 
         cmd.args(["-movflags", "+faststart"])
             .arg(&out_path)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start screen recording: {e}"))?;
+        let stderr_task = spawn_stderr_drain(&mut child);
         Ok(ActiveRecording {
             child,
             output_path: out_path,
             started_at: Instant::now(),
             has_audio,
+            stderr_task,
             _cam_guard: None,
         })
     }
@@ -348,7 +357,8 @@ impl CaptureManager {
         let max_secs = self.cfg.max_recording_secs.to_string();
 
         let mut cmd = Command::new("ffmpeg");
-        cmd.arg("-y")
+        cmd.arg("-nostdin")
+            .arg("-y")
             .args(["-hide_banner", "-loglevel", "error"])
             .args([
                 "-f",
@@ -387,19 +397,21 @@ impl CaptureManager {
 
         cmd.args(["-movflags", "+faststart"])
             .arg(&out_path)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start webcam recording: {e}"))?;
+        let stderr_task = spawn_stderr_drain(&mut child);
         Ok(ActiveRecording {
             child,
             output_path: out_path,
             started_at: Instant::now(),
             has_audio,
+            stderr_task,
             _cam_guard: Some(cam_guard),
         })
     }
@@ -414,28 +426,67 @@ impl CaptureManager {
 
         let mut cmd = Command::new("ffmpeg");
         cmd.env("XDG_RUNTIME_DIR", &self.cfg.pulse_runtime_dir)
+            .arg("-nostdin")
             .arg("-y")
             .args(["-hide_banner", "-loglevel", "error"])
             .args([
                 "-f", "pulse", "-i", "default", "-t", &max_secs, "-c:a", "libopus", "-b:a", "64k",
             ])
             .arg(&out_path)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start mic recording: {e}"))?;
+        let stderr_task = spawn_stderr_drain(&mut child);
         Ok(ActiveRecording {
             child,
             output_path: out_path,
             started_at: Instant::now(),
             has_audio: true,
+            stderr_task,
             _cam_guard: None,
         })
     }
+}
+
+fn send_sigint(pid: u32) {
+    if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: Valid child PID owned by this process; sends SIGINT so ffmpeg finalizes output cleanly.
+        unsafe {
+            libc::kill(raw_pid, libc::SIGINT);
+        }
+    }
+}
+
+/// Continuously drain child stderr into a bounded tail buffer so the pipe never blocks.
+fn spawn_stderr_drain(child: &mut Child) -> Option<JoinHandle<String>> {
+    let stderr = child.stderr.take()?;
+    Some(tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut tail = VecDeque::with_capacity(20);
+        while let Ok(Some(line)) = lines.next_line().await {
+            if tail.len() == 20 {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+        tail.into_iter().collect::<Vec<_>>().join("\n")
+    }))
+}
+
+async fn collect_stderr(task: Option<JoinHandle<String>>) -> String {
+    let Some(handle) = task else {
+        return String::new();
+    };
+    timeout(Duration::from_millis(500), handle)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 fn temp_recording_path(prefix: &str, ext: &str) -> PathBuf {
@@ -475,16 +526,6 @@ pub fn discover_drm_device(preferred: Option<&str>, dri_dir: &Path) -> Result<St
         .into_iter()
         .next()
         .ok_or_else(|| format!("No DRM card devices found in {}", dri_dir.display()))
-}
-
-async fn read_child_stderr(child: &mut Child) -> String {
-    use tokio::io::AsyncReadExt;
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = timeout(Duration::from_millis(500), stderr.read_to_end(&mut buf)).await;
-    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
 #[cfg(test)]
