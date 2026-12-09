@@ -1,11 +1,14 @@
 [package]
-name = "bot"
+name = "specter-archwatcher"
 version = "0.1.0"
 edition = "2024"
+description = "Headless Arch Linux systemd Telegram watcher bot with boot/shutdown telemetry"
 
 [dependencies]
+chrono = "0.4"
 dotenvy = "0.15.7"
 log = "0.4.35"
 pretty_env_logger = "0.6.0"
+sysinfo = "0.40.5"
 teloxide = { version = "0.17.0", features = ["macros"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time"] }
