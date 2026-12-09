@@ -16,6 +16,8 @@ pub const PAGE_SIZE: usize = 8;
 pub const PREVIEW_CHUNK_CHARS: usize = 3000;
 pub const TELEGRAM_MAX_UPLOAD_BYTES: u64 = 49 * 1024 * 1024;
 pub const TELEGRAM_MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
+const CORRUPT_MAGIC: &[u8; 8] = b"SPCRPT01";
+const CORRUPT_FOOTER_LEN: u64 = 32;
 
 /// Sort criteria for directory listings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +84,7 @@ pub struct DirEntryItem {
     pub id: u64,
     pub name: String,
     pub is_dir: bool,
+    pub is_corrupted: bool,
     pub size_bytes: u64,
 }
 
@@ -113,6 +116,7 @@ pub struct PathDetails {
     pub mime_type: String,
     pub is_image: bool,
     pub is_archive: bool,
+    pub is_corrupted: bool,
     pub is_protected: bool,
 }
 
@@ -315,6 +319,7 @@ impl FileManager {
                 id,
                 name: entry.name,
                 is_dir: entry.is_dir,
+                is_corrupted: entry.is_corrupted,
                 size_bytes: entry.size_bytes,
             });
         }
@@ -491,6 +496,25 @@ impl FileManager {
         Ok(dest)
     }
 
+    /// Scramble a file's bytes in-place so no application can open it, keeping it 100% reversible.
+    pub async fn corrupt_file(&self, target: &Path) -> Result<(), String> {
+        if is_protected_root(target) {
+            return Err("Cannot corrupt a protected system path.".to_string());
+        }
+        let target_buf = target.to_path_buf();
+        tokio::task::spawn_blocking(move || corrupt_file_sync(&target_buf))
+            .await
+            .map_err(|e| format!("Corrupt task failed: {e}"))?
+    }
+
+    /// Restore a Specter-corrupted file back to its exact original bytes.
+    pub async fn uncorrupt_file(&self, target: &Path) -> Result<(), String> {
+        let target_buf = target.to_path_buf();
+        tokio::task::spawn_blocking(move || uncorrupt_file_sync(&target_buf))
+            .await
+            .map_err(|e| format!("Uncorrupt task failed: {e}"))?
+    }
+
     pub async fn delete_path(&self, target: &Path) -> Result<(), String> {
         if is_protected_root(target) {
             return Err("Refusing to delete protected root path.".to_string());
@@ -646,6 +670,7 @@ struct RawEntry {
     path: PathBuf,
     name: String,
     is_dir: bool,
+    is_corrupted: bool,
     size_bytes: u64,
     modified_sys: Option<SystemTime>,
 }
@@ -677,11 +702,14 @@ fn read_sorted_dir(
             .unwrap_or(false);
         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let modified_sys = meta.and_then(|m| m.modified().ok());
+        let is_corrupted =
+            !is_dir && size_bytes >= CORRUPT_FOOTER_LEN && is_file_corrupted_sync(&path);
 
         list.push(RawEntry {
             path,
             name,
             is_dir,
+            is_corrupted,
             size_bytes,
             modified_sys,
         });
@@ -744,8 +772,11 @@ fn build_path_details(path: &Path) -> Result<PathDetails, String> {
             || lower.ends_with(".tar.zst")
             || lower.ends_with(".tar.bz2"));
 
+    let is_corrupted = !is_dir && size_bytes >= CORRUPT_FOOTER_LEN && is_file_corrupted_sync(path);
     let mime_type = if is_dir {
         "inode/directory".to_string()
+    } else if is_corrupted {
+        "application/x-specter-corrupted".to_string()
     } else {
         detect_mime(path)
     };
@@ -762,6 +793,7 @@ fn build_path_details(path: &Path) -> Result<PathDetails, String> {
         mime_type,
         is_image,
         is_archive,
+        is_corrupted,
         is_protected: is_protected_root(path),
     })
 }
@@ -953,6 +985,137 @@ fn archive_stem(name: &str) -> &str {
     "extracted"
 }
 
+fn is_file_corrupted_sync(path: &Path) -> bool {
+    read_corrupt_footer(path).is_ok_and(|opt| opt.is_some())
+}
+
+fn read_corrupt_footer(path: &Path) -> Result<Option<([u8; 16], u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Metadata error: {e}"))?
+        .len();
+    if file_len < CORRUPT_FOOTER_LEN {
+        return Ok(None);
+    }
+
+    file.seek(SeekFrom::End(-(CORRUPT_FOOTER_LEN as i64)))
+        .map_err(|e| format!("Seek error: {e}"))?;
+    let mut footer = [0_u8; CORRUPT_FOOTER_LEN as usize];
+    file.read_exact(&mut footer)
+        .map_err(|e| format!("Read footer error: {e}"))?;
+
+    if &footer[24..32] != CORRUPT_MAGIC {
+        return Ok(None);
+    }
+
+    let orig_len = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+    if orig_len.saturating_add(CORRUPT_FOOTER_LEN) != file_len {
+        return Ok(None);
+    }
+
+    let key: [u8; 16] = footer[0..16].try_into().unwrap();
+    Ok(Some((key, orig_len)))
+}
+
+fn generate_scramble_key() -> [u8; 16] {
+    use std::io::Read;
+    let mut key = [0_u8; 16];
+    if let Ok(mut urandom) = fs::File::open("/dev/urandom")
+        && urandom.read_exact(&mut key).is_ok()
+        && key.iter().any(|&b| b != 0)
+    {
+        return key;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    key.copy_from_slice(&nanos.to_le_bytes());
+    key
+}
+
+fn xor_file_range_in_place(file: &mut fs::File, len: u64, key: &[u8; 16]) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const CHUNK: usize = 65_536;
+    let mut buf = vec![0_u8; CHUNK];
+    let mut offset = 0_u64;
+
+    while offset < len {
+        let to_read = ((len - offset) as usize).min(CHUNK);
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Seek error: {e}"))?;
+        file.read_exact(&mut buf[..to_read])
+            .map_err(|e| format!("Read error: {e}"))?;
+
+        for (idx, byte) in buf[..to_read].iter_mut().enumerate() {
+            let pos = offset + idx as u64;
+            let mask = key[(pos as usize) % 16] ^ ((pos >> 4) as u8);
+            *byte ^= mask;
+        }
+
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Seek write error: {e}"))?;
+        file.write_all(&buf[..to_read])
+            .map_err(|e| format!("Write error: {e}"))?;
+        offset += to_read as u64;
+    }
+    Ok(())
+}
+
+fn corrupt_file_sync(path: &Path) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot access file: {e}"))?;
+    if meta.is_dir() {
+        return Err("Only files can be corrupted.".to_string());
+    }
+    if read_corrupt_footer(path)?.is_some() {
+        return Err("File is already corrupted.".to_string());
+    }
+
+    let orig_len = meta.len();
+    let key = generate_scramble_key();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Cannot open file for writing: {e}"))?;
+
+    xor_file_range_in_place(&mut file, orig_len, &key)?;
+
+    file.seek(SeekFrom::Start(orig_len))
+        .map_err(|e| format!("Seek footer error: {e}"))?;
+    file.write_all(&key)
+        .map_err(|e| format!("Write key error: {e}"))?;
+    file.write_all(&orig_len.to_le_bytes())
+        .map_err(|e| format!("Write length error: {e}"))?;
+    file.write_all(CORRUPT_MAGIC)
+        .map_err(|e| format!("Write magic error: {e}"))?;
+    file.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    Ok(())
+}
+
+fn uncorrupt_file_sync(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let Some((key, orig_len)) = read_corrupt_footer(path)? else {
+        return Err("File is not Specter-corrupted.".to_string());
+    };
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Cannot open file for writing: {e}"))?;
+
+    xor_file_range_in_place(&mut file, orig_len, &key)?;
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
+    file.set_len(orig_len)
+        .map_err(|e| format!("Truncate error: {e}"))?;
+    file.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    Ok(())
+}
+
 fn format_mode(mode: u32, is_dir: bool) -> String {
     let kind = if is_dir { 'd' } else { '-' };
     let bits = [
@@ -1041,6 +1204,40 @@ mod tests {
 
         fm.delete_path(&sub).await.unwrap();
         assert!(!sub.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn corrupt_and_uncorrupt_restores_exact_bytes_including_empty_files() {
+        let base =
+            std::env::temp_dir().join(format!("specter_corrupt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let fm = FileManager::new(base.clone());
+        let png_like = base.join("image.png");
+        let original = b"\x89PNG\r\n\x1a\nFAKE_PNG_DATA_1234567890_PAYLOAD".to_vec();
+        fs::write(&png_like, &original).unwrap();
+
+        fm.corrupt_file(&png_like).await.unwrap();
+        let scrambled = fs::read(&png_like).unwrap();
+        assert_ne!(scrambled, original);
+        assert!(!scrambled.starts_with(b"\x89PNG"));
+        let details = fm.inspect_path(&png_like).await.unwrap();
+        assert!(details.is_corrupted);
+        assert!(fm.corrupt_file(&png_like).await.is_err());
+
+        fm.uncorrupt_file(&png_like).await.unwrap();
+        assert_eq!(fs::read(&png_like).unwrap(), original);
+        assert!(!fm.inspect_path(&png_like).await.unwrap().is_corrupted);
+
+        let empty = base.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        fm.corrupt_file(&empty).await.unwrap();
+        assert!(fm.inspect_path(&empty).await.unwrap().is_corrupted);
+        fm.uncorrupt_file(&empty).await.unwrap();
+        assert_eq!(fs::read(&empty).unwrap(), b"");
 
         let _ = fs::remove_dir_all(&base);
     }

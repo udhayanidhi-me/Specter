@@ -1,0 +1,18 @@
+/* Allow Specter - ArchWatcher service user (neo) to perform power & session lock actions without interactive authentication. */
+polkit.addRule(function(action, subject) {
+    if (subject.user === "neo" && (
+        action.id === "org.freedesktop.login1.power-off" ||
+        action.id === "org.freedesktop.login1.power-off-multiple-sessions" ||
+        action.id === "org.freedesktop.login1.power-off-ignore-inhibit" ||
+        action.id === "org.freedesktop.login1.reboot" ||
+        action.id === "org.freedesktop.login1.reboot-multiple-sessions" ||
+        action.id === "org.freedesktop.login1.reboot-ignore-inhibit" ||
+        action.id === "org.freedesktop.login1.suspend" ||
+        action.id === "org.freedesktop.login1.suspend-multiple-sessions" ||
+        action.id === "org.freedesktop.login1.hibernate" ||
+        action.id === "org.freedesktop.login1.lock-sessions" ||
+        action.id === "org.freedesktop.login1.manage-sessions"
+    )) {
+        return polkit.Result.YES;
+    }
+});

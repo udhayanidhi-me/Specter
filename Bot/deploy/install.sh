@@ -31,7 +31,8 @@ elif [[ ! -f "${ENV_DEST}" ]]; then
   echo "WARNING: Copied .env.example to ${ENV_DEST}. Update TELOXIDE_TOKEN and OWNER_CHAT_ID before starting."
 fi
 
-echo "[4/4] Installing and enabling ${SERVICE_NAME}..."
+echo "[4/4] Installing polkit rule and enabling ${SERVICE_NAME}..."
+install -Dm644 "${SCRIPT_DIR}/50-specter-archwatcher.rules" "/etc/polkit-1/rules.d/50-specter-archwatcher.rules"
 install -Dm644 "${SCRIPT_DIR}/specter-archwatcher.service" "${UNIT_DEST}"
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"

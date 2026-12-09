@@ -18,8 +18,11 @@ use crate::{
         ClipboardOp, FileManager, PendingPrompt, PromptKind, TELEGRAM_MAX_DOWNLOAD_BYTES,
         TELEGRAM_MAX_UPLOAD_BYTES, unique_dest_path,
     },
+    power::{PowerManager, ScheduledKind},
     telemetry,
-    ui::{self, CaptureAction, CaptureCallback, FmCallback, NavTarget, Origin, Screen},
+    ui::{
+        self, CaptureAction, CaptureCallback, FmCallback, NavTarget, Origin, PowerCallback, Screen,
+    },
 };
 
 /// Supported slash commands registered with Telegram's command menu.
@@ -42,6 +45,8 @@ pub enum Command {
     Capture,
     #[command(description = "open the interactive file manager")]
     Files,
+    #[command(description = "shutdown, restart, lock, display power, and timers")]
+    Power,
     #[command(description = "display available commands")]
     Help,
 }
@@ -76,6 +81,7 @@ async fn handle_command(
     cfg: Arc<Config>,
     capture: CaptureManager,
     fm: FileManager,
+    power: PowerManager,
 ) -> ResponseResult<()> {
     let _ = fm.take_pending().await;
 
@@ -86,11 +92,12 @@ async fn handle_command(
         Command::Procs => Screen::Procs,
         Command::Capture => Screen::Capture,
         Command::Files => Screen::Files,
+        Command::Power => Screen::Power,
         Command::Help => Screen::Help,
     };
 
     let target = NavTarget::new(Origin::Start, screen);
-    let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &fm).await;
+    let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &fm, &power).await;
     send_html(&bot, msg.chat.id, text, Some(keyboard)).await?;
     Ok(())
 }
@@ -364,6 +371,7 @@ async fn handle_callback(
     cfg: Arc<Config>,
     capture: CaptureManager,
     fm: FileManager,
+    power: PowerManager,
 ) -> ResponseResult<()> {
     let Some(data) = q.data.as_deref() else {
         bot.answer_callback_query(q.id).await?;
@@ -372,7 +380,7 @@ async fn handle_callback(
 
     if let Some(target) = NavTarget::from_callback_data(data) {
         let _ = fm.take_pending().await;
-        let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &fm).await;
+        let (text, keyboard) = render_target(target, &cfg.bot_name, &capture, &fm, &power).await;
         bot.answer_callback_query(q.id.clone()).await?;
         if let Some(msg) = q.regular_message() {
             edit_html_message(&bot, msg.chat.id, msg.id, text, keyboard).await?;
@@ -387,6 +395,11 @@ async fn handle_callback(
 
     if let Some(fm_cb) = FmCallback::from_callback_data(data) {
         return handle_fm_callback(bot, q, cfg, fm, fm_cb).await;
+    }
+
+    if let Some(pwr_cb) = PowerCallback::from_callback_data(data) {
+        let _ = fm.take_pending().await;
+        return handle_power_callback(bot, q, cfg, power, pwr_cb).await;
     }
 
     bot.answer_callback_query(q.id)
@@ -882,6 +895,73 @@ async fn handle_fm_callback(
                 }
             });
         }
+        FmCallback::Corrupt(id) => {
+            let Some(path) = fm.resolve_id(id).await else {
+                bot.answer_callback_query(q.id.clone())
+                    .text("Expired")
+                    .await?;
+                return Ok(());
+            };
+            bot.answer_callback_query(q.id.clone())
+                .text("Corrupting file...")
+                .await?;
+            let fm_clone = fm.clone();
+            let bot_name = cfg.bot_name.clone();
+            tokio::spawn(async move {
+                match fm_clone.corrupt_file(&path).await {
+                    Ok(()) => {
+                        if let Ok(details) = fm_clone.inspect_path(&path).await {
+                            let (text, kb) = ui::render_fm_details(&bot_name, &details);
+                            let _ = edit_html_message(&bot, chat_id, msg_id, text, kb).await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = send_html(
+                            &bot,
+                            chat_id,
+                            format!("❌ Corrupt failed: <code>{}</code>", ui::escape_html(&err)),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+        FmCallback::Uncorrupt(id) => {
+            let Some(path) = fm.resolve_id(id).await else {
+                bot.answer_callback_query(q.id.clone())
+                    .text("Expired")
+                    .await?;
+                return Ok(());
+            };
+            bot.answer_callback_query(q.id.clone())
+                .text("Restoring file...")
+                .await?;
+            let fm_clone = fm.clone();
+            let bot_name = cfg.bot_name.clone();
+            tokio::spawn(async move {
+                match fm_clone.uncorrupt_file(&path).await {
+                    Ok(()) => {
+                        if let Ok(details) = fm_clone.inspect_path(&path).await {
+                            let (text, kb) = ui::render_fm_details(&bot_name, &details);
+                            let _ = edit_html_message(&bot, chat_id, msg_id, text, kb).await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = send_html(
+                            &bot,
+                            chat_id,
+                            format!(
+                                "❌ Uncorrupt failed: <code>{}</code>",
+                                ui::escape_html(&err)
+                            ),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
         FmCallback::AskDelete(id) => {
             let Some(path) = fm.resolve_id(id).await else {
                 bot.answer_callback_query(q.id.clone())
@@ -1261,6 +1341,7 @@ async fn render_target(
     bot_name: &str,
     capture: &CaptureManager,
     fm: &FileManager,
+    power: &PowerManager,
 ) -> (String, InlineKeyboardMarkup) {
     match (target.origin, target.screen) {
         (Origin::Boot, Screen::Home) => {
@@ -1316,11 +1397,220 @@ async fn render_target(
                 ui::keyboard_for(target),
             ),
         },
+        (_, Screen::Power) => {
+            let status = power.status().await;
+            ui::render_power_menu(bot_name, &status)
+        }
         (_, Screen::Help) => (
             ui::render_help_message(bot_name, &Command::descriptions().to_string()),
             ui::keyboard_for(target),
         ),
     }
+}
+
+async fn handle_power_callback(
+    bot: Bot,
+    q: CallbackQuery,
+    cfg: Arc<Config>,
+    power: PowerManager,
+    action: PowerCallback,
+) -> ResponseResult<()> {
+    let Some(msg) = q.regular_message() else {
+        bot.answer_callback_query(q.id).await?;
+        return Ok(());
+    };
+    let chat_id = msg.chat.id;
+    let msg_id = msg.id;
+
+    match action {
+        PowerCallback::Refresh => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let status = power.status().await;
+            let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::Lock => match power.lock_screen().await {
+            Ok(()) => {
+                bot.answer_callback_query(q.id.clone())
+                    .text("PC locked")
+                    .await?;
+                let status = power.status().await;
+                let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+                edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+            }
+            Err(err) => {
+                bot.answer_callback_query(q.id.clone())
+                    .text(truncate_callback_alert(&err))
+                    .show_alert(true)
+                    .await?;
+            }
+        },
+        PowerCallback::DisplayOff | PowerCallback::DisplayOn => {
+            let off = matches!(action, PowerCallback::DisplayOff);
+            match power.set_display_power(off).await {
+                Ok(()) => {
+                    bot.answer_callback_query(q.id.clone())
+                        .text(if off {
+                            "Display turned off"
+                        } else {
+                            "Display turned on"
+                        })
+                        .await?;
+                    let status = power.status().await;
+                    let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+                    edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+                }
+                Err(err) => {
+                    bot.answer_callback_query(q.id.clone())
+                        .text(truncate_callback_alert(&err))
+                        .show_alert(true)
+                        .await?;
+                }
+            }
+        }
+        PowerCallback::Suspend => match power.suspend_now().await {
+            Ok(()) => {
+                bot.answer_callback_query(q.id.clone())
+                    .text("Suspending PC...")
+                    .await?;
+            }
+            Err(err) => {
+                bot.answer_callback_query(q.id.clone())
+                    .text(truncate_callback_alert(&err))
+                    .show_alert(true)
+                    .await?;
+            }
+        },
+        PowerCallback::AskShutdown => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let (text, kb) =
+                ui::render_power_confirm("Shutdown PC", PowerCallback::ConfirmShutdown);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::AskReboot => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let (text, kb) = ui::render_power_confirm("Restart PC", PowerCallback::ConfirmReboot);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::AskLogout => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let (text, kb) =
+                ui::render_power_confirm("Log Out Session", PowerCallback::ConfirmLogout);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::ConfirmShutdown => {
+            bot.answer_callback_query(q.id.clone())
+                .text("Shutting down...")
+                .await?;
+            let _ = edit_html_message(
+                &bot,
+                chat_id,
+                msg_id,
+                format!(
+                    "⏻ <b>{}</b>\nShutting down PC now...",
+                    ui::escape_html(&cfg.bot_name)
+                ),
+                InlineKeyboardMarkup::default(),
+            )
+            .await;
+            if let Err(err) = power.shutdown_now().await {
+                let _ = send_html(
+                    &bot,
+                    chat_id,
+                    format!("❌ Shutdown failed: <code>{}</code>", ui::escape_html(&err)),
+                    None,
+                )
+                .await;
+            }
+        }
+        PowerCallback::ConfirmReboot => {
+            bot.answer_callback_query(q.id.clone())
+                .text("Restarting...")
+                .await?;
+            let _ = edit_html_message(
+                &bot,
+                chat_id,
+                msg_id,
+                format!(
+                    "🔄 <b>{}</b>\nRestarting PC now...",
+                    ui::escape_html(&cfg.bot_name)
+                ),
+                InlineKeyboardMarkup::default(),
+            )
+            .await;
+            if let Err(err) = power.reboot_now().await {
+                let _ = send_html(
+                    &bot,
+                    chat_id,
+                    format!("❌ Restart failed: <code>{}</code>", ui::escape_html(&err)),
+                    None,
+                )
+                .await;
+            }
+        }
+        PowerCallback::ConfirmLogout => {
+            bot.answer_callback_query(q.id.clone())
+                .text("Logging out...")
+                .await?;
+            if let Err(err) = power.logout_user().await {
+                let _ = send_html(
+                    &bot,
+                    chat_id,
+                    format!("❌ Log out failed: <code>{}</code>", ui::escape_html(&err)),
+                    None,
+                )
+                .await;
+            } else {
+                let status = power.status().await;
+                let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+                edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+            }
+        }
+        PowerCallback::TimerMenu => {
+            bot.answer_callback_query(q.id.clone()).await?;
+            let (text, kb) = ui::render_power_timer_menu(&cfg.bot_name);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::ScheduleShutdown(mins) => {
+            let info = power.schedule_power(ScheduledKind::Shutdown, mins).await;
+            bot.answer_callback_query(q.id.clone())
+                .text(format!(
+                    "Shutdown scheduled in {mins}m ({})",
+                    info.fires_at.format("%I:%M %p")
+                ))
+                .await?;
+            let status = power.status().await;
+            let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::ScheduleReboot(mins) => {
+            let info = power.schedule_power(ScheduledKind::Reboot, mins).await;
+            bot.answer_callback_query(q.id.clone())
+                .text(format!(
+                    "Restart scheduled in {mins}m ({})",
+                    info.fires_at.format("%I:%M %p")
+                ))
+                .await?;
+            let status = power.status().await;
+            let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+        PowerCallback::CancelTimer => {
+            let cancelled = power.cancel_timer().await;
+            bot.answer_callback_query(q.id.clone())
+                .text(if cancelled {
+                    "Timer cancelled"
+                } else {
+                    "No active timer"
+                })
+                .await?;
+            let status = power.status().await;
+            let (text, kb) = ui::render_power_menu(&cfg.bot_name, &status);
+            edit_html_message(&bot, chat_id, msg_id, text, kb).await?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Telegram limits `answerCallbackQuery` alert text to 200 characters.

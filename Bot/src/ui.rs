@@ -6,6 +6,7 @@ use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::{
     capture::CaptureStatus,
     filemanager::{ClipboardOp, DirListing, PathDetails, PromptKind, TextPreview},
+    power::PowerStatus,
     telemetry::{
         SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes,
         format_duration,
@@ -46,6 +47,7 @@ pub enum Screen {
     Procs,
     Capture,
     Files,
+    Power,
     Help,
 }
 
@@ -58,6 +60,7 @@ impl Screen {
             Self::Procs => "p",
             Self::Capture => "cap",
             Self::Files => "fm",
+            Self::Power => "pwr",
             Self::Help => "hp",
         }
     }
@@ -70,8 +73,79 @@ impl Screen {
             "p" => Some(Self::Procs),
             "cap" => Some(Self::Capture),
             "fm" => Some(Self::Files),
+            "pwr" => Some(Self::Power),
             "hp" => Some(Self::Help),
             _ => None,
+        }
+    }
+}
+
+/// Interactive callbacks for `/power` (`pwr:<op>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerCallback {
+    Refresh,
+    Lock,
+    DisplayOff,
+    DisplayOn,
+    AskShutdown,
+    ConfirmShutdown,
+    AskReboot,
+    ConfirmReboot,
+    AskLogout,
+    ConfirmLogout,
+    Suspend,
+    TimerMenu,
+    ScheduleShutdown(u64),
+    ScheduleReboot(u64),
+    CancelTimer,
+}
+
+impl PowerCallback {
+    pub fn to_callback_data(self) -> String {
+        match self {
+            Self::Refresh => "pwr:r".to_string(),
+            Self::Lock => "pwr:lk".to_string(),
+            Self::DisplayOff => "pwr:doff".to_string(),
+            Self::DisplayOn => "pwr:don".to_string(),
+            Self::AskShutdown => "pwr:sd_a".to_string(),
+            Self::ConfirmShutdown => "pwr:sd_c".to_string(),
+            Self::AskReboot => "pwr:rb_a".to_string(),
+            Self::ConfirmReboot => "pwr:rb_c".to_string(),
+            Self::AskLogout => "pwr:lo_a".to_string(),
+            Self::ConfirmLogout => "pwr:lo_c".to_string(),
+            Self::Suspend => "pwr:sus".to_string(),
+            Self::TimerMenu => "pwr:tm".to_string(),
+            Self::ScheduleShutdown(m) => format!("pwr:tsd:{m}"),
+            Self::ScheduleReboot(m) => format!("pwr:trb:{m}"),
+            Self::CancelTimer => "pwr:tc".to_string(),
+        }
+    }
+
+    pub fn from_callback_data(data: &str) -> Option<Self> {
+        let rest = data.strip_prefix("pwr:")?;
+        match rest {
+            "r" => Some(Self::Refresh),
+            "lk" => Some(Self::Lock),
+            "doff" => Some(Self::DisplayOff),
+            "don" => Some(Self::DisplayOn),
+            "sd_a" => Some(Self::AskShutdown),
+            "sd_c" => Some(Self::ConfirmShutdown),
+            "rb_a" => Some(Self::AskReboot),
+            "rb_c" => Some(Self::ConfirmReboot),
+            "lo_a" => Some(Self::AskLogout),
+            "lo_c" => Some(Self::ConfirmLogout),
+            "sus" => Some(Self::Suspend),
+            "tm" => Some(Self::TimerMenu),
+            "tc" => Some(Self::CancelTimer),
+            _ => {
+                if let Some(m) = rest.strip_prefix("tsd:") {
+                    Some(Self::ScheduleShutdown(m.parse().ok()?))
+                } else if let Some(m) = rest.strip_prefix("trb:") {
+                    Some(Self::ScheduleReboot(m.parse().ok()?))
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -103,6 +177,8 @@ pub enum FmCallback {
     ClearClip,
     Compress(u64),
     Extract(u64),
+    Corrupt(u64),
+    Uncorrupt(u64),
     AskDelete(u64),
     ConfirmDelete(u64),
     CancelPrompt,
@@ -135,6 +211,8 @@ impl FmCallback {
             Self::ClearClip => "fm:cc".to_string(),
             Self::Compress(id) => format!("fm:zp:{id}"),
             Self::Extract(id) => format!("fm:ex:{id}"),
+            Self::Corrupt(id) => format!("fm:cr:{id}"),
+            Self::Uncorrupt(id) => format!("fm:uc:{id}"),
             Self::AskDelete(id) => format!("fm:da:{id}"),
             Self::ConfirmDelete(id) => format!("fm:dx:{id}"),
             Self::CancelPrompt => "fm:cx".to_string(),
@@ -173,6 +251,8 @@ impl FmCallback {
             "cc" => Some(Self::ClearClip),
             "zp" => Some(Self::Compress(parts.next()?.parse().ok()?)),
             "ex" => Some(Self::Extract(parts.next()?.parse().ok()?)),
+            "cr" => Some(Self::Corrupt(parts.next()?.parse().ok()?)),
+            "uc" => Some(Self::Uncorrupt(parts.next()?.parse().ok()?)),
             "da" => Some(Self::AskDelete(parts.next()?.parse().ok()?)),
             "dx" => Some(Self::ConfirmDelete(parts.next()?.parse().ok()?)),
             "cx" => Some(Self::CancelPrompt),
@@ -327,9 +407,15 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
                     "🧰 Capture",
                     NavTarget::new(Origin::Start, Screen::Capture).to_callback_data(),
                 ),
+            ],
+            vec![
                 InlineKeyboardButton::callback(
                     "📁 Files",
                     NavTarget::new(Origin::Start, Screen::Files).to_callback_data(),
+                ),
+                InlineKeyboardButton::callback(
+                    "⚡ Power",
+                    NavTarget::new(Origin::Start, Screen::Power).to_callback_data(),
                 ),
             ],
             vec![
@@ -385,7 +471,179 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
                 NavTarget::new(origin, Screen::Home).to_callback_data(),
             ),
         ]]),
+        (_, Screen::Power) => InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback("🔄 Refresh", PowerCallback::Refresh.to_callback_data()),
+            InlineKeyboardButton::callback(
+                "⬅️ Back",
+                NavTarget::new(origin, Screen::Home).to_callback_data(),
+            ),
+        ]]),
     }
+}
+
+/// Render the `/power` control panel text & keyboard.
+pub fn render_power_menu(bot_name: &str, status: &PowerStatus) -> (String, InlineKeyboardMarkup) {
+    let lock_str = match status.screen_locked {
+        Some(true) => "🔒 Locked",
+        Some(false) => "🔓 Unlocked",
+        None => "Unknown",
+    };
+    let disp_str = match status.display_off {
+        Some(true) => "🌑 Off (PowerSave)",
+        Some(false) => "💡 On",
+        None => "Unknown",
+    };
+    let suspend_str = if status.suspend_available {
+        "Available"
+    } else {
+        "Disabled (nosleep.conf)"
+    };
+
+    let mut text = format!(
+        "⚡ <b>{} — Power Manager</b>\n\n\
+        <blockquote>\
+        <b>Uptime:</b> <code>{}</code>\n\
+        <b>Sessions:</b> <code>{}</code>\n\
+        <b>Screen:</b> {}\n\
+        <b>Display:</b> {}\n\
+        <b>Suspend:</b> {}\
+        </blockquote>",
+        escape_html(bot_name),
+        escape_html(&format_duration(status.uptime_secs)),
+        status.session_count,
+        lock_str,
+        disp_str,
+        suspend_str,
+    );
+
+    if let Some(sched) = &status.scheduled {
+        text.push_str(&format!(
+            "\n\n⏳ <b>Scheduled {}:</b> in <code>{}</code> (at <code>{}</code>)",
+            sched.kind.label(),
+            escape_html(&format_duration(sched.remaining_secs)),
+            escape_html(&sched.fires_at.format("%I:%M %p").to_string())
+        ));
+    }
+
+    let mut rows = vec![
+        vec![
+            InlineKeyboardButton::callback("🔒 Lock PC", PowerCallback::Lock.to_callback_data()),
+            InlineKeyboardButton::callback(
+                "🌑 Display Off",
+                PowerCallback::DisplayOff.to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "💡 Display On",
+                PowerCallback::DisplayOn.to_callback_data(),
+            ),
+        ],
+        vec![
+            InlineKeyboardButton::callback(
+                "⏻ Shutdown",
+                PowerCallback::AskShutdown.to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "🔄 Restart",
+                PowerCallback::AskReboot.to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "🚪 Log Out",
+                PowerCallback::AskLogout.to_callback_data(),
+            ),
+        ],
+    ];
+
+    let mut row3 = vec![InlineKeyboardButton::callback(
+        "⏱️ Schedule Timer",
+        PowerCallback::TimerMenu.to_callback_data(),
+    )];
+    if status.suspend_available {
+        row3.push(InlineKeyboardButton::callback(
+            "😴 Suspend",
+            PowerCallback::Suspend.to_callback_data(),
+        ));
+    }
+    if status.scheduled.is_some() {
+        row3.push(InlineKeyboardButton::callback(
+            "❌ Cancel Timer",
+            PowerCallback::CancelTimer.to_callback_data(),
+        ));
+    }
+    rows.push(row3);
+
+    rows.push(vec![
+        InlineKeyboardButton::callback("🔄 Refresh", PowerCallback::Refresh.to_callback_data()),
+        InlineKeyboardButton::callback(
+            "⬅️ Back to Hub",
+            NavTarget::new(Origin::Start, Screen::Home).to_callback_data(),
+        ),
+    ]);
+
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+/// Render 2-step confirmation for destructive power actions.
+pub fn render_power_confirm(
+    action: &str,
+    confirm_cb: PowerCallback,
+) -> (String, InlineKeyboardMarkup) {
+    let text = format!(
+        "⚠️ <b>Confirm {}</b>\n\n\
+        Are you sure you want to <b>{}</b> this PC right now?",
+        escape_html(action),
+        escape_html(&action.to_ascii_lowercase())
+    );
+    let kb = InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(format!("✅ Yes, {action}"), confirm_cb.to_callback_data()),
+        InlineKeyboardButton::callback("❌ Cancel", PowerCallback::Refresh.to_callback_data()),
+    ]]);
+    (text, kb)
+}
+
+/// Render scheduled power timer picker (`5m / 15m / 30m / 60m`).
+pub fn render_power_timer_menu(bot_name: &str) -> (String, InlineKeyboardMarkup) {
+    let text = format!(
+        "⏱️ <b>{} — Schedule Power Timer</b>\n\
+        Choose an automatic Shutdown or Restart countdown:",
+        escape_html(bot_name)
+    );
+    let kb = InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback(
+                "⏻ Shutdown 5m",
+                PowerCallback::ScheduleShutdown(5).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "⏻ Shutdown 15m",
+                PowerCallback::ScheduleShutdown(15).to_callback_data(),
+            ),
+        ],
+        vec![
+            InlineKeyboardButton::callback(
+                "⏻ Shutdown 30m",
+                PowerCallback::ScheduleShutdown(30).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "⏻ Shutdown 60m",
+                PowerCallback::ScheduleShutdown(60).to_callback_data(),
+            ),
+        ],
+        vec![
+            InlineKeyboardButton::callback(
+                "🔄 Restart 5m",
+                PowerCallback::ScheduleReboot(5).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "🔄 Restart 15m",
+                PowerCallback::ScheduleReboot(15).to_callback_data(),
+            ),
+        ],
+        vec![InlineKeyboardButton::callback(
+            "⬅️ Back",
+            PowerCallback::Refresh.to_callback_data(),
+        )],
+    ]);
+    (text, kb)
 }
 
 /// Render `/files` directory browser text and keyboard.
@@ -424,6 +682,12 @@ pub fn render_fm_directory(bot_name: &str, listing: &DirListing) -> (String, Inl
     for item in &listing.items {
         let label = if item.is_dir {
             format!("📁 {}/", truncate_label(&item.name, 36))
+        } else if item.is_corrupted {
+            format!(
+                "☣️ {} ({})",
+                truncate_label(&item.name, 26),
+                format_compact_size(item.size_bytes)
+            )
         } else {
             format!(
                 "📄 {} ({})",
@@ -508,7 +772,13 @@ pub fn render_fm_directory(bot_name: &str, listing: &DirListing) -> (String, Inl
 
 /// Render file or directory details screen with contextual actions.
 pub fn render_fm_details(bot_name: &str, details: &PathDetails) -> (String, InlineKeyboardMarkup) {
-    let icon = if details.is_dir { "📁" } else { "📄" };
+    let icon = if details.is_dir {
+        "📁"
+    } else if details.is_corrupted {
+        "☣️"
+    } else {
+        "📄"
+    };
     let modified_str = details
         .modified
         .map(|dt| dt.format("%d %b %Y, %I:%M %p").to_string())
@@ -557,6 +827,17 @@ pub fn render_fm_details(bot_name: &str, details: &PathDetails) -> (String, Inli
                 FmCallback::Download(details.id).to_callback_data(),
             ),
         ]);
+    } else if details.is_corrupted {
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                "♻️ Uncorrupt File",
+                FmCallback::Uncorrupt(details.id).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "⬇️ Download",
+                FmCallback::Download(details.id).to_callback_data(),
+            ),
+        ]);
     } else {
         let preview_btn = if details.is_image {
             InlineKeyboardButton::callback(
@@ -583,7 +864,7 @@ pub fn render_fm_details(bot_name: &str, details: &PathDetails) -> (String, Inli
             "✏️ Rename",
             FmCallback::AskRename(details.id).to_callback_data(),
         )];
-        if !details.is_dir && !details.is_image {
+        if !details.is_dir && !details.is_image && !details.is_corrupted {
             edit_row.push(InlineKeyboardButton::callback(
                 "📝 Write Text",
                 FmCallback::AskEditText(details.id).to_callback_data(),
@@ -606,13 +887,20 @@ pub fn render_fm_details(bot_name: &str, details: &PathDetails) -> (String, Inli
             "📦 Compress (.zip)",
             FmCallback::Compress(details.id).to_callback_data(),
         )];
-        if details.is_archive {
+        if details.is_archive && !details.is_corrupted {
             archive_row.push(InlineKeyboardButton::callback(
                 "📂 Extract Here",
                 FmCallback::Extract(details.id).to_callback_data(),
             ));
         }
         rows.push(archive_row);
+
+        if !details.is_dir && !details.is_corrupted {
+            rows.push(vec![InlineKeyboardButton::callback(
+                "☣️ Corrupt File",
+                FmCallback::Corrupt(details.id).to_callback_data(),
+            )]);
+        }
 
         rows.push(vec![
             InlineKeyboardButton::callback(
@@ -1444,6 +1732,8 @@ mod tests {
         let cases = [
             FmCallback::Open(123456),
             FmCallback::PreviewText(999, 42),
+            FmCallback::Corrupt(55),
+            FmCallback::Uncorrupt(55),
             FmCallback::ConfirmDelete(777),
             FmCallback::JumpRoot(2),
             FmCallback::Paste,
@@ -1452,6 +1742,20 @@ mod tests {
             let encoded = cb.to_callback_data();
             assert!(encoded.len() <= 64);
             assert_eq!(FmCallback::from_callback_data(&encoded), Some(cb));
+        }
+
+        let pwr_cases = [
+            PowerCallback::Lock,
+            PowerCallback::AskShutdown,
+            PowerCallback::ConfirmShutdown,
+            PowerCallback::ScheduleShutdown(15),
+            PowerCallback::ScheduleReboot(5),
+            PowerCallback::CancelTimer,
+        ];
+        for p in pwr_cases {
+            let encoded = p.to_callback_data();
+            assert!(encoded.len() <= 64);
+            assert_eq!(PowerCallback::from_callback_data(&encoded), Some(p));
         }
     }
 }
