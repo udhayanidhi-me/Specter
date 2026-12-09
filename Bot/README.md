@@ -17,6 +17,7 @@ A headless Arch Linux system watcher and Telegram bot built in Rust with [`telox
 - `/temps` — Detailed Linux `hwmon` temperature, power, and clock sensors
 - `/procs` — Top processes by CPU and memory usage
 - `/capture` — Interactive toolkit for Screenshot, Screen Rec (Start/Stop), Webcam Pic & Video (Start/Stop), and Mic Audio (Start/Stop)
+- `/files` — Interactive full-stack file manager (browse, search, preview, upload/download, copy/cut/paste, rename, zip/extract, delete)
 - `/help` — Available commands
 
 ## Local Development

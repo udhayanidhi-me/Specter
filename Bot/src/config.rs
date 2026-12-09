@@ -1,4 +1,4 @@
-use std::env;
+use std::{env, path::PathBuf};
 use teloxide::types::ChatId;
 
 /// Runtime configuration loaded from environment variables (and optional `.env`).
@@ -15,6 +15,7 @@ pub struct Config {
     pub drm_device: Option<String>,
     pub pulse_runtime_dir: String,
     pub max_recording_secs: u64,
+    pub file_manager_home: PathBuf,
 }
 
 impl Config {
@@ -89,6 +90,13 @@ impl Config {
             .filter(|&n| n > 0)
             .unwrap_or(300);
 
+        let file_manager_home = env::var("FILE_MANAGER_HOME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/home/neo"));
+
         Ok(Self {
             bot_token,
             owner_chat_id: ChatId(owner_id),
@@ -101,6 +109,7 @@ impl Config {
             drm_device,
             pulse_runtime_dir,
             max_recording_secs,
+            file_manager_home,
         })
     }
 }

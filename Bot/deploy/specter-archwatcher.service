@@ -19,11 +19,11 @@ KillSignal=SIGTERM
 StandardOutput=journal
 StandardError=journal
 
-# Hardening (read-only host access; bot never needs foreground or disk writes)
+# Standard Linux permissions apply for User=neo; PrivateTmp isolates temp artifacts.
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
+ProtectSystem=false
+ProtectHome=false
 
 [Install]
 WantedBy=multi-user.target

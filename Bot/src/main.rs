@@ -2,6 +2,7 @@ mod bot;
 mod camera;
 mod capture;
 mod config;
+mod filemanager;
 mod telemetry;
 mod ui;
 mod watcher;
@@ -15,7 +16,10 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::{bot::Command, camera::CameraCapture, capture::CaptureManager, config::Config};
+use crate::{
+    bot::Command, camera::CameraCapture, capture::CaptureManager, config::Config,
+    filemanager::FileManager,
+};
 
 #[tokio::main]
 async fn main() {
@@ -39,9 +43,14 @@ async fn main() {
 
     let camera = CameraCapture::new(cfg.camera_device.clone(), cfg.camera_resolution.clone());
     let capture_mgr = CaptureManager::new(Arc::clone(&cfg), camera.clone());
+    let file_mgr = FileManager::new(cfg.file_manager_home.clone());
 
     let mut dispatcher = Dispatcher::builder(tg_bot.clone(), bot::build_handler())
-        .dependencies(dptree::deps![Arc::clone(&cfg), capture_mgr.clone()])
+        .dependencies(dptree::deps![
+            Arc::clone(&cfg),
+            capture_mgr.clone(),
+            file_mgr
+        ])
         .build();
 
     let shutdown_token = dispatcher.shutdown_token();

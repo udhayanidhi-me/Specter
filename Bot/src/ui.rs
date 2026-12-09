@@ -1,8 +1,11 @@
+use std::path::PathBuf;
+
 use chrono::Local;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::{
     capture::CaptureStatus,
+    filemanager::{ClipboardOp, DirListing, PathDetails, PromptKind, TextPreview},
     telemetry::{
         SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes,
         format_duration,
@@ -42,6 +45,7 @@ pub enum Screen {
     Temps,
     Procs,
     Capture,
+    Files,
     Help,
 }
 
@@ -53,6 +57,7 @@ impl Screen {
             Self::Temps => "t",
             Self::Procs => "p",
             Self::Capture => "cap",
+            Self::Files => "fm",
             Self::Help => "hp",
         }
     }
@@ -64,7 +69,113 @@ impl Screen {
             "t" => Some(Self::Temps),
             "p" => Some(Self::Procs),
             "cap" => Some(Self::Capture),
+            "fm" => Some(Self::Files),
             "hp" => Some(Self::Help),
+            _ => None,
+        }
+    }
+}
+
+/// Interactive callbacks for `/files` (`fm:<op>[:<arg1>[:<arg2>]]`), always <= 24 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FmCallback {
+    Open(u64),
+    Inspect(u64),
+    Up,
+    Bookmarks,
+    JumpRoot(u8),
+    Page(usize),
+    CycleSort,
+    ToggleHidden,
+    Refresh,
+    Download(u64),
+    PreviewText(u64, usize),
+    PreviewPhoto(u64),
+    AskNewFolder,
+    AskNewFile,
+    AskRename(u64),
+    AskEditText(u64),
+    AskSearch,
+    AskUpload,
+    Copy(u64),
+    Cut(u64),
+    Paste,
+    ClearClip,
+    Compress(u64),
+    Extract(u64),
+    AskDelete(u64),
+    ConfirmDelete(u64),
+    CancelPrompt,
+}
+
+impl FmCallback {
+    pub fn to_callback_data(self) -> String {
+        match self {
+            Self::Open(id) => format!("fm:o:{id}"),
+            Self::Inspect(id) => format!("fm:i:{id}"),
+            Self::Up => "fm:u".to_string(),
+            Self::Bookmarks => "fm:bm".to_string(),
+            Self::JumpRoot(idx) => format!("fm:j:{idx}"),
+            Self::Page(p) => format!("fm:p:{p}"),
+            Self::CycleSort => "fm:s".to_string(),
+            Self::ToggleHidden => "fm:h".to_string(),
+            Self::Refresh => "fm:r".to_string(),
+            Self::Download(id) => format!("fm:dl:{id}"),
+            Self::PreviewText(id, p) => format!("fm:pv:{id}:{p}"),
+            Self::PreviewPhoto(id) => format!("fm:ph:{id}"),
+            Self::AskNewFolder => "fm:nf".to_string(),
+            Self::AskNewFile => "fm:nt".to_string(),
+            Self::AskRename(id) => format!("fm:rn:{id}"),
+            Self::AskEditText(id) => format!("fm:ed:{id}"),
+            Self::AskSearch => "fm:sr".to_string(),
+            Self::AskUpload => "fm:ul".to_string(),
+            Self::Copy(id) => format!("fm:cp:{id}"),
+            Self::Cut(id) => format!("fm:ct:{id}"),
+            Self::Paste => "fm:ps".to_string(),
+            Self::ClearClip => "fm:cc".to_string(),
+            Self::Compress(id) => format!("fm:zp:{id}"),
+            Self::Extract(id) => format!("fm:ex:{id}"),
+            Self::AskDelete(id) => format!("fm:da:{id}"),
+            Self::ConfirmDelete(id) => format!("fm:dx:{id}"),
+            Self::CancelPrompt => "fm:cx".to_string(),
+        }
+    }
+
+    pub fn from_callback_data(data: &str) -> Option<Self> {
+        let rest = data.strip_prefix("fm:")?;
+        let mut parts = rest.split(':');
+        let op = parts.next()?;
+        match op {
+            "o" => Some(Self::Open(parts.next()?.parse().ok()?)),
+            "i" => Some(Self::Inspect(parts.next()?.parse().ok()?)),
+            "u" => Some(Self::Up),
+            "bm" => Some(Self::Bookmarks),
+            "j" => Some(Self::JumpRoot(parts.next()?.parse().ok()?)),
+            "p" => Some(Self::Page(parts.next()?.parse().ok()?)),
+            "s" => Some(Self::CycleSort),
+            "h" => Some(Self::ToggleHidden),
+            "r" => Some(Self::Refresh),
+            "dl" => Some(Self::Download(parts.next()?.parse().ok()?)),
+            "pv" => Some(Self::PreviewText(
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            )),
+            "ph" => Some(Self::PreviewPhoto(parts.next()?.parse().ok()?)),
+            "nf" => Some(Self::AskNewFolder),
+            "nt" => Some(Self::AskNewFile),
+            "rn" => Some(Self::AskRename(parts.next()?.parse().ok()?)),
+            "ed" => Some(Self::AskEditText(parts.next()?.parse().ok()?)),
+            "sr" => Some(Self::AskSearch),
+            "ul" => Some(Self::AskUpload),
+            "cp" => Some(Self::Copy(parts.next()?.parse().ok()?)),
+            "ct" => Some(Self::Cut(parts.next()?.parse().ok()?)),
+            "ps" => Some(Self::Paste),
+            "cc" => Some(Self::ClearClip),
+            "zp" => Some(Self::Compress(parts.next()?.parse().ok()?)),
+            "ex" => Some(Self::Extract(parts.next()?.parse().ok()?)),
+            "da" => Some(Self::AskDelete(parts.next()?.parse().ok()?)),
+            "dx" => Some(Self::ConfirmDelete(parts.next()?.parse().ok()?)),
+            "cx" => Some(Self::CancelPrompt),
             _ => None,
         }
     }
@@ -216,6 +327,10 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
                     "🧰 Capture",
                     NavTarget::new(Origin::Start, Screen::Capture).to_callback_data(),
                 ),
+                InlineKeyboardButton::callback(
+                    "📁 Files",
+                    NavTarget::new(Origin::Start, Screen::Files).to_callback_data(),
+                ),
             ],
             vec![
                 InlineKeyboardButton::callback(
@@ -263,6 +378,475 @@ pub fn keyboard_for(target: NavTarget) -> InlineKeyboardMarkup {
             ]])
         }
         (_, Screen::Capture) => capture_keyboard(origin, &CaptureStatus::default()),
+        (_, Screen::Files) => InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback("🔄 Open Files", FmCallback::Refresh.to_callback_data()),
+            InlineKeyboardButton::callback(
+                "⬅️ Back",
+                NavTarget::new(origin, Screen::Home).to_callback_data(),
+            ),
+        ]]),
+    }
+}
+
+/// Render `/files` directory browser text and keyboard.
+pub fn render_fm_directory(bot_name: &str, listing: &DirListing) -> (String, InlineKeyboardMarkup) {
+    let mut text = format!(
+        "📁 <b>{} — File Manager</b>\n\
+        <b>Path:</b> <code>{}</code>\n\
+        <i>{} items · Sort: {} · Page {}/{}</i>",
+        escape_html(bot_name),
+        escape_html(&listing.cwd.display().to_string()),
+        listing.total_items,
+        listing.sort_by.label(),
+        listing.page + 1,
+        listing.total_pages,
+    );
+
+    if let Some(clip) = &listing.clipboard {
+        let (kind, p) = match clip {
+            ClipboardOp::Copy(p) => ("Copy", p),
+            ClipboardOp::Cut(p) => ("Cut", p),
+        };
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+        text.push_str(&format!(
+            "\n📋 <b>Clipboard ({}):</b> <code>{}</code>",
+            kind,
+            escape_html(name)
+        ));
+    }
+
+    if listing.items.is_empty() {
+        text.push_str("\n\n<i>Empty directory.</i>");
+    }
+
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+
+    for item in &listing.items {
+        let label = if item.is_dir {
+            format!("📁 {}/", truncate_label(&item.name, 36))
+        } else {
+            format!(
+                "📄 {} ({})",
+                truncate_label(&item.name, 28),
+                format_compact_size(item.size_bytes)
+            )
+        };
+        rows.push(vec![InlineKeyboardButton::callback(
+            label,
+            FmCallback::Open(item.id).to_callback_data(),
+        )]);
+    }
+
+    if listing.total_pages > 1 {
+        let mut nav_row = Vec::new();
+        if listing.page > 0 {
+            nav_row.push(InlineKeyboardButton::callback(
+                "◀️ Prev",
+                FmCallback::Page(listing.page - 1).to_callback_data(),
+            ));
+        }
+        nav_row.push(InlineKeyboardButton::callback(
+            format!("· {}/{} ·", listing.page + 1, listing.total_pages),
+            FmCallback::Refresh.to_callback_data(),
+        ));
+        if listing.page + 1 < listing.total_pages {
+            nav_row.push(InlineKeyboardButton::callback(
+                "Next ▶️",
+                FmCallback::Page(listing.page + 1).to_callback_data(),
+            ));
+        }
+        rows.push(nav_row);
+    }
+
+    rows.push(vec![
+        InlineKeyboardButton::callback("⬆️ Up", FmCallback::Up.to_callback_data()),
+        InlineKeyboardButton::callback("🔖 Places", FmCallback::Bookmarks.to_callback_data()),
+        InlineKeyboardButton::callback(
+            "⚙️ Folder",
+            FmCallback::Inspect(listing.cwd_id).to_callback_data(),
+        ),
+        InlineKeyboardButton::callback("🔄 Refresh", FmCallback::Refresh.to_callback_data()),
+    ]);
+
+    rows.push(vec![
+        InlineKeyboardButton::callback("📁+ Folder", FmCallback::AskNewFolder.to_callback_data()),
+        InlineKeyboardButton::callback("📝+ File", FmCallback::AskNewFile.to_callback_data()),
+        InlineKeyboardButton::callback("⬆️ Upload", FmCallback::AskUpload.to_callback_data()),
+    ]);
+
+    let hidden_label = if listing.show_hidden {
+        "👁️ Hide .files"
+    } else {
+        "👁️ Show .files"
+    };
+    rows.push(vec![
+        InlineKeyboardButton::callback("🔍 Search", FmCallback::AskSearch.to_callback_data()),
+        InlineKeyboardButton::callback(
+            format!("🔀 {}", listing.sort_by.label()),
+            FmCallback::CycleSort.to_callback_data(),
+        ),
+        InlineKeyboardButton::callback(hidden_label, FmCallback::ToggleHidden.to_callback_data()),
+    ]);
+
+    if listing.clipboard.is_some() {
+        rows.push(vec![
+            InlineKeyboardButton::callback("📋 Paste Here", FmCallback::Paste.to_callback_data()),
+            InlineKeyboardButton::callback(
+                "✖️ Clear Clip",
+                FmCallback::ClearClip.to_callback_data(),
+            ),
+        ]);
+    }
+
+    rows.push(vec![InlineKeyboardButton::callback(
+        "⬅️ Back to Hub",
+        NavTarget::new(Origin::Start, Screen::Home).to_callback_data(),
+    )]);
+
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+/// Render file or directory details screen with contextual actions.
+pub fn render_fm_details(bot_name: &str, details: &PathDetails) -> (String, InlineKeyboardMarkup) {
+    let icon = if details.is_dir { "📁" } else { "📄" };
+    let modified_str = details
+        .modified
+        .map(|dt| dt.format("%d %b %Y, %I:%M %p").to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let size_line = if let Some(count) = details.dir_children_count {
+        format!("<b>Items:</b> <code>{count}</code>")
+    } else {
+        format!(
+            "<b>Size:</b> <code>{}</code> (<code>{} B</code>)",
+            escape_html(&format_bytes(details.size_bytes)),
+            details.size_bytes
+        )
+    };
+
+    let text = format!(
+        "{} <b>{} — Item Details</b>\n\n\
+        <blockquote>\
+        <b>Name:</b> <code>{}</code>\n\
+        <b>Path:</b> <code>{}</code>\n\
+        {}\n\
+        <b>Type:</b> <code>{}</code>\n\
+        <b>Perms:</b> <code>{}</code>\n\
+        <b>Modified:</b> <code>{}</code>\
+        </blockquote>",
+        icon,
+        escape_html(bot_name),
+        escape_html(&details.name),
+        escape_html(&details.path.display().to_string()),
+        size_line,
+        escape_html(&details.mime_type),
+        escape_html(&details.mode_str),
+        escape_html(&modified_str),
+    );
+
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+
+    if details.is_dir {
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                "📂 Open",
+                FmCallback::Open(details.id).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "⬇️ Zip & Download",
+                FmCallback::Download(details.id).to_callback_data(),
+            ),
+        ]);
+    } else {
+        let preview_btn = if details.is_image {
+            InlineKeyboardButton::callback(
+                "🖼️ View Photo",
+                FmCallback::PreviewPhoto(details.id).to_callback_data(),
+            )
+        } else {
+            InlineKeyboardButton::callback(
+                "👁️ Preview Text",
+                FmCallback::PreviewText(details.id, 0).to_callback_data(),
+            )
+        };
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                "⬇️ Download",
+                FmCallback::Download(details.id).to_callback_data(),
+            ),
+            preview_btn,
+        ]);
+    }
+
+    if !details.is_protected {
+        let mut edit_row = vec![InlineKeyboardButton::callback(
+            "✏️ Rename",
+            FmCallback::AskRename(details.id).to_callback_data(),
+        )];
+        if !details.is_dir && !details.is_image {
+            edit_row.push(InlineKeyboardButton::callback(
+                "📝 Write Text",
+                FmCallback::AskEditText(details.id).to_callback_data(),
+            ));
+        }
+        rows.push(edit_row);
+
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                "📋 Copy",
+                FmCallback::Copy(details.id).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "✂️ Cut",
+                FmCallback::Cut(details.id).to_callback_data(),
+            ),
+        ]);
+
+        let mut archive_row = vec![InlineKeyboardButton::callback(
+            "📦 Compress (.zip)",
+            FmCallback::Compress(details.id).to_callback_data(),
+        )];
+        if details.is_archive {
+            archive_row.push(InlineKeyboardButton::callback(
+                "📂 Extract Here",
+                FmCallback::Extract(details.id).to_callback_data(),
+            ));
+        }
+        rows.push(archive_row);
+
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                "🗑️ Delete",
+                FmCallback::AskDelete(details.id).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback("⬅️ Back", FmCallback::Refresh.to_callback_data()),
+        ]);
+    } else {
+        rows.push(vec![InlineKeyboardButton::callback(
+            "⬅️ Back",
+            FmCallback::Refresh.to_callback_data(),
+        )]);
+    }
+
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+/// Render paginated text preview.
+pub fn render_fm_preview(preview: &TextPreview) -> (String, InlineKeyboardMarkup) {
+    let text = format!(
+        "👁️ <b>{}</b> (Page {}/{} · {})\n<pre><code>{}</code></pre>",
+        escape_html(
+            preview
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+        ),
+        preview.page + 1,
+        preview.total_pages,
+        escape_html(&format_bytes(preview.total_bytes)),
+        escape_html(&preview.content),
+    );
+
+    let mut rows = Vec::new();
+    if preview.total_pages > 1 {
+        let mut nav = Vec::new();
+        if preview.page > 0 {
+            nav.push(InlineKeyboardButton::callback(
+                "◀️ Prev",
+                FmCallback::PreviewText(preview.file_id, preview.page - 1).to_callback_data(),
+            ));
+        }
+        if preview.page + 1 < preview.total_pages {
+            nav.push(InlineKeyboardButton::callback(
+                "Next ▶️",
+                FmCallback::PreviewText(preview.file_id, preview.page + 1).to_callback_data(),
+            ));
+        }
+        if !nav.is_empty() {
+            rows.push(nav);
+        }
+    }
+
+    rows.push(vec![
+        InlineKeyboardButton::callback(
+            "⬇️ Download",
+            FmCallback::Download(preview.file_id).to_callback_data(),
+        ),
+        InlineKeyboardButton::callback(
+            "⬅️ Back",
+            FmCallback::Inspect(preview.file_id).to_callback_data(),
+        ),
+    ]);
+
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+/// Render quick bookmark locations.
+pub fn render_fm_bookmarks(bot_name: &str) -> (String, InlineKeyboardMarkup) {
+    let text = format!(
+        "🔖 <b>{} — Quick Places</b>\nChoose a location to open:",
+        escape_html(bot_name)
+    );
+    let kb = InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback(
+                "🏠 /home/neo",
+                FmCallback::JumpRoot(0).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "💾 /media/Data",
+                FmCallback::JumpRoot(1).to_callback_data(),
+            ),
+        ],
+        vec![
+            InlineKeyboardButton::callback(
+                "📥 ~/Downloads",
+                FmCallback::JumpRoot(2).to_callback_data(),
+            ),
+            InlineKeyboardButton::callback(
+                "🖥️ Root (/)",
+                FmCallback::JumpRoot(3).to_callback_data(),
+            ),
+        ],
+        vec![InlineKeyboardButton::callback(
+            "⬅️ Back",
+            FmCallback::Refresh.to_callback_data(),
+        )],
+    ]);
+    (text, kb)
+}
+
+/// Render interactive prompt instructions with a Cancel button.
+pub fn render_fm_prompt(bot_name: &str, kind: &PromptKind) -> (String, InlineKeyboardMarkup) {
+    let body = match kind {
+        PromptKind::NewFolder { dir } => format!(
+            "📁+ <b>New Folder</b> in <code>{}</code>\nSend the folder name:",
+            escape_html(&dir.display().to_string())
+        ),
+        PromptKind::NewFile { dir } => format!(
+            "📝+ <b>New File</b> in <code>{}</code>\nSend <code>filename.txt</code> (or <code>filename.txt</code> on line 1 and file content below):",
+            escape_html(&dir.display().to_string())
+        ),
+        PromptKind::Rename { target } => format!(
+            "✏️ <b>Rename</b> <code>{}</code>\nSend the new name:",
+            escape_html(&target.display().to_string())
+        ),
+        PromptKind::Search { dir } => format!(
+            "🔍 <b>Search</b> inside <code>{}</code>\nSend part of the filename to find:",
+            escape_html(&dir.display().to_string())
+        ),
+        PromptKind::Upload { dir } => format!(
+            "⬆️ <b>Upload to</b> <code>{}</code>\nSend any Telegram file, photo, video, audio, or voice note (up to 20 MB):",
+            escape_html(&dir.display().to_string())
+        ),
+        PromptKind::WritePath { path } => format!(
+            "📝 <b>Write Text</b> to <code>{}</code>\nSend the new text content:",
+            escape_html(&path.display().to_string())
+        ),
+    };
+
+    let text = format!("📁 <b>{}</b>\n\n{}", escape_html(bot_name), body);
+    let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "❌ Cancel",
+        FmCallback::CancelPrompt.to_callback_data(),
+    )]]);
+    (text, kb)
+}
+
+/// Render explicit two-step delete confirmation screen.
+pub fn render_fm_delete_confirm(details: &PathDetails) -> (String, InlineKeyboardMarkup) {
+    let kind = if details.is_dir {
+        "folder and ALL its contents"
+    } else {
+        "file"
+    };
+    let text = format!(
+        "⚠️ <b>Confirm Delete</b>\n\n\
+        Are you sure you want to permanently delete this {}?\n\
+        <blockquote><code>{}</code></blockquote>",
+        kind,
+        escape_html(&details.path.display().to_string())
+    );
+    let kb = InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(
+            "🗑️ Yes, Delete Forever",
+            FmCallback::ConfirmDelete(details.id).to_callback_data(),
+        ),
+        InlineKeyboardButton::callback(
+            "❌ Cancel",
+            FmCallback::Inspect(details.id).to_callback_data(),
+        ),
+    ]]);
+    (text, kb)
+}
+
+/// Render recursive search results as jump buttons.
+pub fn render_fm_search_results(
+    bot_name: &str,
+    root: &PathBuf,
+    query: &str,
+    results: &[(u64, PathBuf, bool)],
+) -> (String, InlineKeyboardMarkup) {
+    let mut text = format!(
+        "🔍 <b>{} — Search Results</b>\n\
+        <b>Query:</b> <code>{}</code> in <code>{}</code>\n\
+        <i>{} matches shown</i>",
+        escape_html(bot_name),
+        escape_html(query),
+        escape_html(&root.display().to_string()),
+        results.len()
+    );
+
+    if results.is_empty() {
+        text.push_str("\n\n<i>No matching files or folders found.</i>");
+    }
+
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = results
+        .iter()
+        .map(|(id, path, is_dir)| {
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.display().to_string());
+            let icon = if *is_dir { "📁" } else { "📄" };
+            vec![InlineKeyboardButton::callback(
+                format!("{icon} {}", truncate_label(&rel, 40)),
+                FmCallback::Open(*id).to_callback_data(),
+            )]
+        })
+        .collect();
+
+    rows.push(vec![InlineKeyboardButton::callback(
+        "⬅️ Back to Folder",
+        FmCallback::Refresh.to_callback_data(),
+    )]);
+
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn format_compact_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1}G", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1}M", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0}K", bytes as f64 / KIB)
+    } else {
+        format!("{bytes}B")
     }
 }
 
@@ -853,5 +1437,21 @@ mod tests {
             .map(|b| b.text.as_str())
             .collect();
         assert!(active_labels.iter().any(|l| l.contains("Stop Screen Rec")));
+    }
+
+    #[test]
+    fn fm_callback_roundtrips_under_telegram_limit() {
+        let cases = [
+            FmCallback::Open(123456),
+            FmCallback::PreviewText(999, 42),
+            FmCallback::ConfirmDelete(777),
+            FmCallback::JumpRoot(2),
+            FmCallback::Paste,
+        ];
+        for cb in cases {
+            let encoded = cb.to_callback_data();
+            assert!(encoded.len() <= 64);
+            assert_eq!(FmCallback::from_callback_data(&encoded), Some(cb));
+        }
     }
 }
