@@ -4,10 +4,11 @@ A headless Arch Linux system watcher and Telegram bot built in Rust with [`telox
 
 ## Features
 
-- **Headless Boot & Shutdown Notifications**: Runs as a system-level `systemd` daemon (`multi-user.target`, `After=network-online.target`) independently of monitor state or user login. Sends a boot report with local time, system overview, storage, network IPs, and hardware temperatures, and sends an offline notice on `SIGTERM` / `SIGINT` / `SIGHUP` (system shutdown, reboot, or service stop).
-- **Modern Telegram Bot UI**: HTML-formatted telemetry blocks, registered `/` command menu, and inline keyboard buttons (`Refresh`, `Temps`, `Top Procs`, `Help`) with in-place message updates.
+- **Headless Boot & Shutdown Notifications**: Runs as a system-level `systemd` daemon (`multi-user.target`, `After=network-online.target`) independently of monitor state or user login. Sends a concise greeting when the PC turns on and an offline notice on `SIGTERM` / `SIGINT` / `SIGHUP` (system shutdown, reboot, or service stop).
+- **Real-Time GDM Login & Failure Photo Alerts**: Streams `gdm-password` PAM events via `journalctl` and captures an in-memory `MJPG` webcam frame via `ffmpeg` whenever someone logs in or fails a password attempt in GDM.
+- **Modern Telegram Bot UI**: HTML-formatted telemetry blocks, registered `/` command menu, and origin-aware inline keyboard navigation with `⬅️ Back` support.
 - **Owner-Only Guard**: Commands and callback interactions are restricted to `OWNER_CHAT_ID`.
-- **Extensible Structure**: Modular separation across `config`, `telemetry`, `ui`, and `bot` so additional custom watchers and commands can be added cleanly.
+- **Extensible Structure**: Modular separation across `config`, `telemetry`, `camera`, `watcher`, `ui`, and `bot` so additional custom watchers and commands can be added cleanly.
 
 ## Commands
 

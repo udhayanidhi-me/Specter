@@ -1,7 +1,11 @@
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
-use crate::telemetry::{
-    SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes, format_duration,
+use crate::{
+    telemetry::{
+        SensorReading, ShutdownReason, SystemSnapshot, extract_key_temps, format_bytes,
+        format_duration,
+    },
+    watcher::AuthEvent,
 };
 
 /// Tracks whether a navigation flow started from the automatic boot alert or `/start` hub.
@@ -408,6 +412,68 @@ pub fn render_help_message(bot_name: &str, commands_text: &str) -> String {
     )
 }
 
+/// Render a concise HTML photo caption for GDM login / failure events (<= 1024 chars).
+pub fn render_auth_alert_caption(bot_name: &str, event: &AuthEvent) -> String {
+    match event {
+        AuthEvent::LoginSuccess {
+            user,
+            tty,
+            timestamp,
+        } => {
+            let time_str = timestamp.format("%d %b %Y, %I:%M:%S %p").to_string();
+            let tty_line = tty
+                .as_deref()
+                .map(|t| format!("\n<b>TTY:</b> <code>{}</code>", escape_html(t)))
+                .unwrap_or_default();
+            format!(
+                "🔓 <b>{}</b>\n\
+                Someone logged into your PC.\n\n\
+                <blockquote>\
+                <b>User:</b> <code>{}</code>\n\
+                <b>Time:</b> <code>{}</code>{}\
+                </blockquote>",
+                escape_html(bot_name),
+                escape_html(user),
+                escape_html(&time_str),
+                tty_line
+            )
+        }
+        AuthEvent::UnlockSuccess { timestamp } => {
+            let time_str = timestamp.format("%d %b %Y, %I:%M:%S %p").to_string();
+            format!(
+                "🔓 <b>{}</b>\n\
+                Screen unlocked.\n\n\
+                <blockquote><b>Time:</b> <code>{}</code></blockquote>",
+                escape_html(bot_name),
+                escape_html(&time_str)
+            )
+        }
+        AuthEvent::AuthFailure {
+            user,
+            tty,
+            timestamp,
+        } => {
+            let time_str = timestamp.format("%d %b %Y, %I:%M:%S %p").to_string();
+            let tty_line = tty
+                .as_deref()
+                .map(|t| format!("\n<b>TTY:</b> <code>{}</code>", escape_html(t)))
+                .unwrap_or_default();
+            format!(
+                "🚨 <b>{}</b>\n\
+                Failed GDM password attempt!\n\n\
+                <blockquote>\
+                <b>User:</b> <code>{}</code>\n\
+                <b>Time:</b> <code>{}</code>{}\
+                </blockquote>",
+                escape_html(bot_name),
+                escape_html(user),
+                escape_html(&time_str),
+                tty_line
+            )
+        }
+    }
+}
+
 fn render_summary_block(now_str: &str, snap: &SystemSnapshot) -> String {
     let mem_pct = percentage(snap.mem_used_bytes, snap.mem_total_bytes);
     let temps = extract_key_temps(&snap.sensors);
@@ -572,5 +638,18 @@ mod tests {
             .flatten()
             .any(|b| b.text.contains("Back"));
         assert!(has_back);
+    }
+
+    #[test]
+    fn auth_alert_caption_fits_telegram_limit() {
+        let fail = AuthEvent::AuthFailure {
+            user: "neo".to_string(),
+            tty: Some("/dev/tty1".to_string()),
+            timestamp: Local::now(),
+        };
+        let caption = render_auth_alert_caption("Specter - ArchWatcher", &fail);
+        assert!(caption.contains("Failed GDM password attempt!"));
+        assert!(caption.contains("neo"));
+        assert!(caption.len() <= 1024);
     }
 }

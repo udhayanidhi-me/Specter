@@ -3,7 +3,7 @@ use std::sync::Arc;
 use teloxide::{
     dispatching::UpdateHandler,
     prelude::*,
-    types::{InlineKeyboardMarkup, LinkPreviewOptions, ParseMode},
+    types::{InlineKeyboardMarkup, InputFile, LinkPreviewOptions, ParseMode},
     utils::command::BotCommands,
 };
 
@@ -154,6 +154,19 @@ pub async fn send_html(
     }
 
     req.await
+}
+
+/// Send an HTML-captioned photo from memory.
+pub async fn send_photo_html(
+    bot: &Bot,
+    chat_id: ChatId,
+    photo: InputFile,
+    caption: String,
+) -> ResponseResult<Message> {
+    bot.send_photo(chat_id, photo)
+        .caption(caption)
+        .parse_mode(ParseMode::Html)
+        .await
 }
 
 fn disabled_link_preview() -> LinkPreviewOptions {

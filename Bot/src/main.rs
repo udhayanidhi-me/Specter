@@ -1,17 +1,20 @@
 mod bot;
+mod camera;
 mod config;
 mod telemetry;
 mod ui;
+mod watcher;
 
 use std::{sync::Arc, time::Duration};
 
 use teloxide::{prelude::*, utils::command::BotCommands};
 use tokio::{
     signal::unix::{SignalKind, signal},
+    sync::watch,
     time::{Instant, sleep, timeout},
 };
 
-use crate::{bot::Command, config::Config};
+use crate::{bot::Command, camera::CameraCapture, config::Config};
 
 #[tokio::main]
 async fn main() {
@@ -38,12 +41,22 @@ async fn main() {
         .build();
 
     let shutdown_token = dispatcher.shutdown_token();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_bot = tg_bot.clone();
     let signal_cfg = Arc::clone(&cfg);
+
+    let camera = CameraCapture::new(cfg.camera_device.clone(), cfg.camera_resolution.clone());
+    let watcher_task = tokio::spawn(watcher::run_gdm_watcher(
+        tg_bot.clone(),
+        Arc::clone(&cfg),
+        camera,
+        shutdown_rx,
+    ));
 
     let signal_task = tokio::spawn(async move {
         let signal_name = wait_for_termination_signal().await;
         log::info!("Received {signal_name}; sending offline notification...");
+        let _ = shutdown_tx.send(true);
 
         let reason = telemetry::detect_shutdown_reason();
         let snap = telemetry::collect_shutdown_snapshot().await;
@@ -86,6 +99,7 @@ async fn main() {
 
     dispatcher.dispatch().await;
     let _ = timeout(Duration::from_secs(6), signal_task).await;
+    let _ = timeout(Duration::from_secs(2), watcher_task).await;
     log::info!("{} exited cleanly.", cfg.bot_name);
 }
 

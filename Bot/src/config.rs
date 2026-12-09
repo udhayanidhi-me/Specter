@@ -9,6 +9,9 @@ pub struct Config {
     pub bot_name: String,
     pub boot_retry_attempts: u32,
     pub boot_retry_base_delay_secs: u64,
+    pub camera_device: String,
+    pub camera_resolution: String,
+    pub alert_on_unlock: bool,
 }
 
 impl Config {
@@ -49,12 +52,32 @@ impl Config {
             .filter(|&n| n > 0)
             .unwrap_or(2);
 
+        let camera_device = env::var("CAMERA_DEVICE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "/dev/video0".to_string());
+
+        let camera_resolution = env::var("CAMERA_RESOLUTION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "1280x720".to_string());
+
+        let alert_on_unlock = env::var("ALERT_ON_UNLOCK")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Ok(Self {
             bot_token,
             owner_chat_id: ChatId(owner_id),
             bot_name,
             boot_retry_attempts,
             boot_retry_base_delay_secs,
+            camera_device,
+            camera_resolution,
+            alert_on_unlock,
         })
     }
 }

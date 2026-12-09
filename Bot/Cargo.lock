@@ -1635,6 +1635,8 @@ dependencies = [
  "dotenvy",
  "log",
  "pretty_env_logger",
+ "serde",
+ "serde_json",
  "sysinfo",
  "teloxide",
  "tokio",
