@@ -1064,6 +1064,19 @@ fn xor_file_range_in_place(file: &mut fs::File, len: u64, key: &[u8; 16]) -> Res
     Ok(())
 }
 
+fn finalize_and_restore_modified(
+    file: &mut fs::File,
+    orig_modified: SystemTime,
+) -> Result<(), String> {
+    use std::io::Write;
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
+    file.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    file.set_modified(orig_modified)
+        .map_err(|e| format!("Restore modified time error: {e}"))?;
+    file.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    Ok(())
+}
+
 fn corrupt_file_sync(path: &Path) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
     let meta = fs::metadata(path).map_err(|e| format!("Cannot access file: {e}"))?;
@@ -1075,6 +1088,9 @@ fn corrupt_file_sync(path: &Path) -> Result<(), String> {
     }
 
     let orig_len = meta.len();
+    let orig_modified = meta
+        .modified()
+        .map_err(|e| format!("Cannot read modified time: {e}"))?;
     let key = generate_scramble_key();
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -1092,12 +1108,11 @@ fn corrupt_file_sync(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Write length error: {e}"))?;
     file.write_all(CORRUPT_MAGIC)
         .map_err(|e| format!("Write magic error: {e}"))?;
-    file.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    finalize_and_restore_modified(&mut file, orig_modified)?;
     Ok(())
 }
 
 fn uncorrupt_file_sync(path: &Path) -> Result<(), String> {
-    use std::io::Write;
     let Some((key, orig_len)) = read_corrupt_footer(path)? else {
         return Err("File is not Specter-corrupted.".to_string());
     };
@@ -1107,12 +1122,16 @@ fn uncorrupt_file_sync(path: &Path) -> Result<(), String> {
         .write(true)
         .open(path)
         .map_err(|e| format!("Cannot open file for writing: {e}"))?;
+    let orig_modified = file
+        .metadata()
+        .map_err(|e| format!("Cannot read modified time: {e}"))?
+        .modified()
+        .map_err(|e| format!("Cannot read modified time: {e}"))?;
 
     xor_file_range_in_place(&mut file, orig_len, &key)?;
-    file.flush().map_err(|e| format!("Flush error: {e}"))?;
     file.set_len(orig_len)
         .map_err(|e| format!("Truncate error: {e}"))?;
-    file.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    finalize_and_restore_modified(&mut file, orig_modified)?;
     Ok(())
 }
 
@@ -1219,8 +1238,20 @@ mod tests {
         let png_like = base.join("image.png");
         let original = b"\x89PNG\r\n\x1a\nFAKE_PNG_DATA_1234567890_PAYLOAD".to_vec();
         fs::write(&png_like, &original).unwrap();
+        let past_mtime = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        fs::File::options()
+            .write(true)
+            .open(&png_like)
+            .unwrap()
+            .set_modified(past_mtime)
+            .unwrap();
+        let expected_mtime = fs::metadata(&png_like).unwrap().modified().unwrap();
 
         fm.corrupt_file(&png_like).await.unwrap();
+        assert_eq!(
+            fs::metadata(&png_like).unwrap().modified().unwrap(),
+            expected_mtime
+        );
         let scrambled = fs::read(&png_like).unwrap();
         assert_ne!(scrambled, original);
         assert!(!scrambled.starts_with(b"\x89PNG"));
@@ -1229,14 +1260,33 @@ mod tests {
         assert!(fm.corrupt_file(&png_like).await.is_err());
 
         fm.uncorrupt_file(&png_like).await.unwrap();
+        assert_eq!(
+            fs::metadata(&png_like).unwrap().modified().unwrap(),
+            expected_mtime
+        );
         assert_eq!(fs::read(&png_like).unwrap(), original);
         assert!(!fm.inspect_path(&png_like).await.unwrap().is_corrupted);
 
         let empty = base.join("empty.bin");
         fs::write(&empty, b"").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&empty)
+            .unwrap()
+            .set_modified(past_mtime)
+            .unwrap();
+        let empty_mtime = fs::metadata(&empty).unwrap().modified().unwrap();
         fm.corrupt_file(&empty).await.unwrap();
+        assert_eq!(
+            fs::metadata(&empty).unwrap().modified().unwrap(),
+            empty_mtime
+        );
         assert!(fm.inspect_path(&empty).await.unwrap().is_corrupted);
         fm.uncorrupt_file(&empty).await.unwrap();
+        assert_eq!(
+            fs::metadata(&empty).unwrap().modified().unwrap(),
+            empty_mtime
+        );
         assert_eq!(fs::read(&empty).unwrap(), b"");
 
         let _ = fs::remove_dir_all(&base);
