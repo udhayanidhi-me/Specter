@@ -1,0 +1,8 @@
+# Rust build artifacts
+/Bot/target/
+**/target/
+
+# Environment & secrets (never commit bot tokens)
+.env
+**/.env
+*.env.local
