@@ -33,9 +33,6 @@ async fn main() {
 
     let tg_bot = Bot::new(cfg.bot_token.clone());
 
-    register_commands_with_retry(&tg_bot).await;
-    send_boot_notification(&tg_bot, &cfg).await;
-
     let mut dispatcher = Dispatcher::builder(tg_bot.clone(), bot::build_handler())
         .dependencies(dptree::deps![Arc::clone(&cfg)])
         .build();
@@ -79,12 +76,20 @@ async fn main() {
         }
     });
 
+    // Run startup command sync and boot greeting concurrently so polling and signal handling start immediately.
+    let boot_bot = tg_bot.clone();
+    let boot_cfg = Arc::clone(&cfg);
+    tokio::spawn(async move {
+        register_commands(&boot_bot).await;
+        send_boot_notification(&boot_bot, &boot_cfg).await;
+    });
+
     dispatcher.dispatch().await;
     let _ = timeout(Duration::from_secs(6), signal_task).await;
     log::info!("{} exited cleanly.", cfg.bot_name);
 }
 
-async fn register_commands_with_retry(tg_bot: &Bot) {
+async fn register_commands(tg_bot: &Bot) {
     if let Err(err) = tg_bot.set_my_commands(Command::bot_commands()).await {
         log::warn!("Failed to register Telegram bot commands: {err}");
     }
@@ -111,9 +116,17 @@ async fn send_boot_notification(tg_bot: &Bot, cfg: &Config) {
                 return;
             }
             Err(err) => {
+                let err_str = err.to_string();
+                if err_str.contains("chat not found") || err_str.contains("blocked by the user") {
+                    log::warn!(
+                        "Cannot deliver boot notification to chat {} ({err_str}). Open the bot in Telegram and send /start once.",
+                        cfg.owner_chat_id.0
+                    );
+                    return;
+                }
                 let delay = cfg.boot_retry_base_delay_secs * (1_u64 << (attempt - 1).min(4));
                 log::warn!(
-                    "Boot notification attempt {attempt}/{} failed: {err}. Retrying in {delay}s...",
+                    "Boot notification attempt {attempt}/{} failed: {err_str}. Retrying in {delay}s...",
                     cfg.boot_retry_attempts
                 );
                 if attempt < cfg.boot_retry_attempts {
