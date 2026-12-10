@@ -26,32 +26,43 @@ const TELEGRAM_MAX_UPLOAD_BYTES: u64 = 49 * 1024 * 1024;
 /// Audio backend selected for `ffmpeg` microphone/desktop capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioInput {
-    Pulse { runtime_dir: String },
-    Alsa,
+    Pulse {
+        runtime_dir: String,
+    },
+    Alsa {
+        device: String,
+        ch_layout: Option<String>,
+    },
 }
 
-/// Select PipeWire/Pulse if active, otherwise fall back to ALSA if capture hardware exists.
+/// Select PipeWire/Pulse if active, otherwise fall back to a real hardware ALSA `plughw:C,D` device.
 pub fn select_audio_input(pulse_runtime_dir: &str) -> Result<AudioInput, String> {
     if has_pulse_socket(pulse_runtime_dir) {
         return Ok(AudioInput::Pulse {
             runtime_dir: pulse_runtime_dir.to_string(),
         });
     }
-    if has_alsa_capture_device(Path::new("/dev/snd")) {
-        return Ok(AudioInput::Alsa);
+    if let Some((device, ch_layout)) =
+        discover_alsa_capture_device(Path::new("/proc/asound"), Path::new("/dev/snd"))
+    {
+        return Ok(AudioInput::Alsa { device, ch_layout });
     }
     Err("No active PipeWire socket or ALSA capture device found.".to_string())
 }
 
-/// Apply the selected audio input (`-f pulse -i <src>` or `-f alsa -i default`) to an `ffmpeg` command.
+/// Apply the selected audio input (`-f pulse` or `-f alsa`) to an `ffmpeg` command.
 pub fn apply_audio_input(cmd: &mut Command, audio: &AudioInput, pulse_source: &str) {
     match audio {
         AudioInput::Pulse { runtime_dir } => {
             cmd.env("XDG_RUNTIME_DIR", runtime_dir);
             cmd.args(["-f", "pulse", "-i", pulse_source]);
         }
-        AudioInput::Alsa => {
-            cmd.args(["-f", "alsa", "-i", "default"]);
+        AudioInput::Alsa { device, ch_layout } => {
+            cmd.args(["-f", "alsa"]);
+            if let Some(layout) = ch_layout {
+                cmd.args(["-ch_layout", layout]);
+            }
+            cmd.args(["-i", device]);
         }
     }
 }
@@ -574,14 +585,84 @@ fn has_pulse_socket(runtime_dir: &str) -> bool {
     Path::new(runtime_dir).join("pulse/native").exists()
 }
 
-fn has_alsa_capture_device(snd_dir: &Path) -> bool {
-    fs::read_dir(snd_dir).is_ok_and(|entries| {
-        entries.filter_map(Result::ok).any(|e| {
-            e.file_name()
-                .into_string()
-                .is_ok_and(|name| name.starts_with("pcmC") && name.ends_with('c'))
+fn discover_alsa_capture_device(
+    asound_dir: &Path,
+    snd_dir: &Path,
+) -> Option<(String, Option<String>)> {
+    if let Ok(pcm_text) = fs::read_to_string(asound_dir.join("pcm"))
+        && let Some(found) = parse_alsa_capture_devices(&pcm_text, asound_dir, snd_dir)
+            .into_iter()
+            .next()
+    {
+        return Some(found);
+    }
+
+    let mut nodes: Vec<(u32, u32)> = fs::read_dir(snd_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            parse_snd_capture_node(&name)
         })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next().map(|(card, dev)| {
+        let layout = detect_alsa_capture_layout(asound_dir, card);
+        (format!("plughw:{card},{dev}"), layout)
     })
+}
+
+fn parse_alsa_capture_devices(
+    pcm_text: &str,
+    asound_dir: &Path,
+    snd_dir: &Path,
+) -> Vec<(String, Option<String>)> {
+    let mut candidates: Vec<(bool, u32, u32)> = Vec::new();
+    for line in pcm_text.lines() {
+        let mut parts = line.split(':');
+        let Some(id_part) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some((card_str, dev_str)) = id_part.split_once('-') else {
+            continue;
+        };
+        let (Ok(card), Ok(dev)) = (card_str.parse::<u32>(), dev_str.parse::<u32>()) else {
+            continue;
+        };
+        let rest: String = parts.collect::<Vec<_>>().join(":");
+        if !rest.to_ascii_lowercase().contains("capture") {
+            continue;
+        }
+        if !snd_dir.join(format!("pcmC{card}D{dev}c")).exists() {
+            continue;
+        }
+        let is_usb = rest.to_ascii_lowercase().contains("usb");
+        candidates.push((!is_usb, card, dev));
+    }
+    candidates.sort();
+    candidates
+        .into_iter()
+        .map(|(_, card, dev)| {
+            let layout = detect_alsa_capture_layout(asound_dir, card);
+            (format!("plughw:{card},{dev}"), layout)
+        })
+        .collect()
+}
+
+fn detect_alsa_capture_layout(asound_dir: &Path, card: u32) -> Option<String> {
+    let stream0 = fs::read_to_string(asound_dir.join(format!("card{card}/stream0"))).ok()?;
+    let capture_section = stream0.split("Capture:").nth(1).unwrap_or(&stream0);
+    if capture_section.contains("Channels: 1") || capture_section.contains("Channel map: MONO") {
+        Some("mono".to_string())
+    } else {
+        Some("stereo".to_string())
+    }
+}
+
+fn parse_snd_capture_node(name: &str) -> Option<(u32, u32)> {
+    let body = name.strip_prefix("pcmC")?.strip_suffix('c')?;
+    let (card_str, dev_str) = body.split_once('D')?;
+    Some((card_str.parse().ok()?, dev_str.parse().ok()?))
 }
 
 /// Locate an active DRM card device (preferring explicit override if provided).
@@ -644,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_pulse_socket_and_alsa_capture_nodes() {
+    fn detects_pulse_socket_and_parses_alsa_plughw_devices() {
         let tmp = std::env::temp_dir().join(format!("specter_audio_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("pulse")).unwrap();
@@ -652,13 +733,44 @@ mod tests {
         fs::write(tmp.join("pulse/native"), b"").unwrap();
         assert!(has_pulse_socket(tmp.to_str().unwrap()));
 
+        let asound = tmp.join("asound");
         let snd = tmp.join("snd");
+        fs::create_dir_all(asound.join("card2")).unwrap();
         fs::create_dir_all(&snd).unwrap();
-        assert!(!has_alsa_capture_device(&snd));
-        fs::write(snd.join("pcmC1D0p"), b"").unwrap();
-        assert!(!has_alsa_capture_device(&snd));
+        assert_eq!(discover_alsa_capture_device(&asound, &snd), None);
+
+        fs::write(snd.join("pcmC0D3p"), b"").unwrap();
         fs::write(snd.join("pcmC1D0c"), b"").unwrap();
-        assert!(has_alsa_capture_device(&snd));
+        fs::write(snd.join("pcmC2D0c"), b"").unwrap();
+        fs::write(
+            asound.join("pcm"),
+            "00-03: HDMI 0 : HDMI 0 : playback 1\n\
+             01-00: ALC897 Analog : ALC897 Analog : playback 1 : capture 1\n\
+             02-00: USB Audio : USB Audio : capture 1\n",
+        )
+        .unwrap();
+        fs::write(
+            asound.join("card2/stream0"),
+            "USB Audio\n\nCapture:\n  Interface 3\n    Channels: 1\n    Channel map: MONO\n",
+        )
+        .unwrap();
+
+        let devices = parse_alsa_capture_devices(
+            &fs::read_to_string(asound.join("pcm")).unwrap(),
+            &asound,
+            &snd,
+        );
+        assert_eq!(
+            devices,
+            vec![
+                ("plughw:2,0".to_string(), Some("mono".to_string())),
+                ("plughw:1,0".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            discover_alsa_capture_device(&asound, &snd),
+            Some(("plughw:2,0".to_string(), Some("mono".to_string())))
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
