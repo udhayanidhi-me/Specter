@@ -172,6 +172,11 @@ impl LiveStreamManager {
             mode,
             LiveMode::WebcamOnly | LiveMode::WebcamWithAudio | LiveMode::TelegramRtmp
         );
+        let cam_device = if needs_camera {
+            Some(self.camera.resolve_device()?)
+        } else {
+            None
+        };
         let cam_guard = if needs_camera {
             Some(
                 self.camera
@@ -209,7 +214,10 @@ impl LiveStreamManager {
 
         let (mut child, backend, reader_task, hls_dir_to_clean, live_frame_src) = match mode {
             LiveMode::WebcamOnly => {
-                let spawn = self.spawn_mjpeg_stream()?;
+                let dev = cam_device
+                    .as_deref()
+                    .ok_or_else(|| "No webcam connected.".to_string())?;
+                let spawn = self.spawn_mjpeg_stream(dev)?;
                 (
                     spawn.child,
                     StreamBackend::Mjpeg {
@@ -237,13 +245,16 @@ impl LiveStreamManager {
                 )
             }
             LiveMode::WebcamWithAudio => {
+                let dev = cam_device
+                    .as_deref()
+                    .ok_or_else(|| "No webcam connected.".to_string())?;
                 let audio = audio_input
                     .as_ref()
                     .ok_or_else(|| "Audio input missing".to_string())?;
                 let dir = live_hls_dir(&token);
                 fs::create_dir_all(&dir)
                     .map_err(|e| format!("Failed creating HLS temp dir: {e}"))?;
-                let child = self.spawn_hls_stream(&dir, audio)?;
+                let child = self.spawn_hls_stream(dev, &dir, audio)?;
                 (
                     child,
                     StreamBackend::Hls { dir: dir.clone() },
@@ -253,6 +264,9 @@ impl LiveStreamManager {
                 )
             }
             LiveMode::TelegramRtmp => {
+                let dev = cam_device
+                    .as_deref()
+                    .ok_or_else(|| "No webcam connected.".to_string())?;
                 let audio = audio_input
                     .as_ref()
                     .ok_or_else(|| "Audio input missing".to_string())?;
@@ -261,7 +275,7 @@ impl LiveStreamManager {
                     .telegram_rtmp_url
                     .as_deref()
                     .ok_or_else(|| "TELEGRAM_RTMP_URL is not configured in .env.".to_string())?;
-                let child = self.spawn_rtmp_stream(rtmp_url, audio)?;
+                let child = self.spawn_rtmp_stream(dev, rtmp_url, audio)?;
                 (child, StreamBackend::Rtmp, None, None, None)
             }
         };
@@ -407,10 +421,19 @@ impl LiveStreamManager {
                 self.camera.set_live_source(None);
             }
             cleanup_stream(stream).await;
+            let reason = if matches!(
+                mode,
+                LiveMode::WebcamOnly | LiveMode::WebcamWithAudio | LiveMode::TelegramRtmp
+            ) && self.camera.probe_device().is_none()
+            {
+                "Webcam disconnected".to_string()
+            } else {
+                format!("Stream process ended ({exit_str})")
+            };
             let _ = self.event_tx.send(LiveEvent::Stopped {
                 mode,
                 elapsed_secs: elapsed,
-                reason: format!("Stream process ended ({exit_str})"),
+                reason,
             });
             return true;
         }
@@ -451,7 +474,7 @@ impl LiveStreamManager {
         Ok(local_addr)
     }
 
-    fn spawn_mjpeg_stream(&self) -> Result<MjpegSpawn, String> {
+    fn spawn_mjpeg_stream(&self, cam_device: &str) -> Result<MjpegSpawn, String> {
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-nostdin",
@@ -469,7 +492,7 @@ impl LiveStreamManager {
             "-framerate",
             "30",
             "-i",
-            self.camera.device(),
+            cam_device,
             "-c:v",
             "copy",
             "-f",
@@ -550,7 +573,12 @@ impl LiveStreamManager {
         })
     }
 
-    fn spawn_hls_stream(&self, hls_dir: &Path, audio: &AudioInput) -> Result<Child, String> {
+    fn spawn_hls_stream(
+        &self,
+        cam_device: &str,
+        hls_dir: &Path,
+        audio: &AudioInput,
+    ) -> Result<Child, String> {
         let seg_pattern = hls_dir.join("seg_%05d.ts");
         let playlist = hls_dir.join("index.m3u8");
         let max_secs = self.cfg.live_max_secs.to_string();
@@ -569,7 +597,7 @@ impl LiveStreamManager {
                 "-framerate",
                 "24",
                 "-i",
-                self.camera.device(),
+                cam_device,
             ]);
         apply_audio_input(&mut cmd, audio, "default");
         cmd.args([
@@ -614,7 +642,12 @@ impl LiveStreamManager {
             .map_err(|e| format!("Failed starting webcam+mic HLS stream: {e}"))
     }
 
-    fn spawn_rtmp_stream(&self, rtmp_url: &str, audio: &AudioInput) -> Result<Child, String> {
+    fn spawn_rtmp_stream(
+        &self,
+        cam_device: &str,
+        rtmp_url: &str,
+        audio: &AudioInput,
+    ) -> Result<Child, String> {
         let max_secs = self.cfg.live_max_secs.to_string();
         let mut cmd = Command::new("ffmpeg");
         cmd.arg("-nostdin")
@@ -629,7 +662,7 @@ impl LiveStreamManager {
                 "-framerate",
                 "24",
                 "-i",
-                self.camera.device(),
+                cam_device,
             ]);
         apply_audio_input(&mut cmd, audio, "default");
         cmd.args([

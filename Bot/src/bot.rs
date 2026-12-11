@@ -25,7 +25,7 @@ use crate::{
         self, CaptureAction, CaptureCallback, FmCallback, NavTarget, Origin, PowerCallback, Screen,
     },
 };
-use tokio::sync::{Mutex as TokioMutex, watch};
+use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 
 /// Tracks open `/capture` menus and the active live-stream card so state changes sync everywhere.
 #[derive(Clone, Default)]
@@ -74,13 +74,15 @@ impl CaptureUiTracker {
     }
 }
 
-/// Spawn background listeners that keep `/capture` UI synced on auto-finished recordings & live events.
+/// Spawn background listeners that keep `/capture` UI synced on auto-finished recordings, live events, and camera hot-plug.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_capture_sync_tasks(
     bot: Bot,
     cfg: Arc<Config>,
     capture: CaptureManager,
     live: LiveStreamManager,
     ui_tracker: CaptureUiTracker,
+    mut hotplug_rx: mpsc::UnboundedReceiver<Option<String>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let bot_live = bot.clone();
@@ -123,6 +125,27 @@ pub fn spawn_capture_sync_tasks(
                         None,
                     )
                     .await;
+                }
+            }
+        }
+    });
+
+    let bot_hp = bot.clone();
+    let cfg_hp = Arc::clone(&cfg);
+    let cap_hp = capture.clone();
+    let live_hp = live.clone();
+    let tracker_hp = ui_tracker.clone();
+    let mut shut_hp = shutdown_rx.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shut_hp.changed() => {
+                    if *shut_hp.borrow() { break; }
+                }
+                ev = hotplug_rx.recv() => {
+                    if ev.is_none() { break; }
+                    sync_capture_menus(&bot_hp, &cfg_hp.bot_name, &cap_hp, &live_hp, &tracker_hp).await;
                 }
             }
         }
@@ -1304,6 +1327,7 @@ async fn handle_capture_callback(
                         }
                     }
                     Err(err) => {
+                        sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
                         let _ = send_html(
                             &bot,
                             chat_id,
@@ -1392,6 +1416,7 @@ async fn handle_capture_callback(
                         sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
                     }
                     Err(err) => {
+                        sync_capture_menus(&bot, &cfg.bot_name, &capture, &live, &ui_tracker).await;
                         let _ = send_html(
                             &bot,
                             chat_id,

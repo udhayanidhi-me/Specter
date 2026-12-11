@@ -14,7 +14,7 @@ use std::{sync::Arc, time::Duration};
 use teloxide::{prelude::*, utils::command::BotCommands};
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, sleep, timeout},
 };
 
@@ -68,6 +68,7 @@ async fn main() {
 
     let shutdown_token = dispatcher.shutdown_token();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (hotplug_tx, hotplug_rx) = mpsc::unbounded_channel();
     let signal_bot = tg_bot.clone();
     let signal_cfg = Arc::clone(&cfg);
     let signal_capture = capture_mgr.clone();
@@ -80,13 +81,20 @@ async fn main() {
         capture_mgr.clone(),
         live_mgr.clone(),
         ui_tracker,
+        hotplug_rx,
         shutdown_rx.clone(),
     );
 
     let watcher_task = tokio::spawn(watcher::run_gdm_watcher(
         tg_bot.clone(),
         Arc::clone(&cfg),
+        camera.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    let hotplug_task = tokio::spawn(watcher::run_camera_hotplug_watcher(
         camera,
+        hotplug_tx,
         shutdown_rx,
     ));
 
@@ -140,6 +148,7 @@ async fn main() {
     dispatcher.dispatch().await;
     let _ = timeout(Duration::from_secs(6), signal_task).await;
     let _ = timeout(Duration::from_secs(2), watcher_task).await;
+    let _ = timeout(Duration::from_secs(2), hotplug_task).await;
     log::info!("{} exited cleanly.", cfg.bot_name);
 }
 

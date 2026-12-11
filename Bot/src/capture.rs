@@ -42,12 +42,26 @@ pub fn select_audio_input(pulse_runtime_dir: &str) -> Result<AudioInput, String>
             runtime_dir: pulse_runtime_dir.to_string(),
         });
     }
+    if let Some(active_dir) = discover_any_pulse_runtime_dir(Path::new("/run/user")) {
+        return Ok(AudioInput::Pulse {
+            runtime_dir: active_dir,
+        });
+    }
     if let Some((device, ch_layout)) =
         discover_alsa_capture_device(Path::new("/proc/asound"), Path::new("/dev/snd"))
     {
         return Ok(AudioInput::Alsa { device, ch_layout });
     }
     Err("No active PipeWire socket or ALSA capture device found.".to_string())
+}
+
+/// Describe the currently available audio backend for UI display.
+pub fn describe_audio_status(pulse_runtime_dir: &str) -> String {
+    match select_audio_input(pulse_runtime_dir) {
+        Ok(AudioInput::Pulse { .. }) => "🟢 PipeWire".to_string(),
+        Ok(AudioInput::Alsa { device, .. }) => format!("🟡 ALSA ({device})"),
+        Err(_) => "⚪ Unavailable".to_string(),
+    }
 }
 
 /// Apply the selected audio input (`-f pulse` or `-f alsa`) to an `ffmpeg` command.
@@ -75,12 +89,14 @@ pub enum RecordingKind {
     Mic,
 }
 
-/// Snapshot of active recordings shown in the `/capture` menu.
+/// Snapshot of active recordings and hardware readiness shown in the `/capture` menu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureStatus {
     pub screen_elapsed_secs: Option<u64>,
     pub webcam_elapsed_secs: Option<u64>,
     pub mic_elapsed_secs: Option<u64>,
+    pub webcam_device: Option<String>,
+    pub audio_status: String,
 }
 
 /// Completed recording artifact ready for upload (deleted automatically when dropped).
@@ -148,19 +164,22 @@ impl CaptureManager {
         &self.camera
     }
 
-    /// Return current elapsed seconds for any active recordings.
+    /// Return current elapsed seconds for any active recordings and live hardware status.
     pub async fn status(&self) -> CaptureStatus {
-        let slots = self.slots.lock().await;
+        let (screen_elapsed_secs, webcam_elapsed_secs, mic_elapsed_secs) = {
+            let slots = self.slots.lock().await;
+            (
+                slots.screen.as_ref().map(|r| r.started_at.elapsed().as_secs()),
+                slots.webcam.as_ref().map(|r| r.started_at.elapsed().as_secs()),
+                slots.mic.as_ref().map(|r| r.started_at.elapsed().as_secs()),
+            )
+        };
         CaptureStatus {
-            screen_elapsed_secs: slots
-                .screen
-                .as_ref()
-                .map(|r| r.started_at.elapsed().as_secs()),
-            webcam_elapsed_secs: slots
-                .webcam
-                .as_ref()
-                .map(|r| r.started_at.elapsed().as_secs()),
-            mic_elapsed_secs: slots.mic.as_ref().map(|r| r.started_at.elapsed().as_secs()),
+            screen_elapsed_secs,
+            webcam_elapsed_secs,
+            mic_elapsed_secs,
+            webcam_device: self.camera.probe_device(),
+            audio_status: describe_audio_status(&self.cfg.pulse_runtime_dir),
         }
     }
 
@@ -439,6 +458,7 @@ impl CaptureManager {
     }
 
     fn spawn_webcam_recorder(&self) -> Result<ActiveRecording, String> {
+        let cam_dev = self.camera.resolve_device()?;
         let cam_guard = self
             .camera
             .try_lock_owned()
@@ -462,7 +482,7 @@ impl CaptureManager {
                 "-framerate",
                 "30",
                 "-i",
-                self.camera.device(),
+                &cam_dev,
             ]);
 
         if let Some(ref audio_in) = audio {
@@ -583,6 +603,21 @@ fn temp_recording_path(prefix: &str, ext: &str) -> PathBuf {
 
 fn has_pulse_socket(runtime_dir: &str) -> bool {
     Path::new(runtime_dir).join("pulse/native").exists()
+}
+
+fn discover_any_pulse_runtime_dir(run_user_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(run_user_dir).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.join("pulse/native").exists())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find_map(|p| {
+        // Verify we can actually read the socket directory/file metadata before choosing it.
+        fs::metadata(p.join("pulse/native")).ok()?;
+        Some(p.to_string_lossy().into_owned())
+    })
 }
 
 fn discover_alsa_capture_device(

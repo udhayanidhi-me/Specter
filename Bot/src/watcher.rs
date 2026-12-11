@@ -6,7 +6,7 @@ use teloxide::{prelude::*, types::InputFile};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, sleep},
 };
 
@@ -220,6 +220,99 @@ pub async fn run_gdm_watcher(
     }
 }
 
+/// Monitor `video4linux` udev events (with polling fallback) and notify when a webcam is connected/unplugged.
+pub async fn run_camera_hotplug_watcher(
+    camera: CameraCapture,
+    hotplug_tx: mpsc::UnboundedSender<Option<String>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut last_seen = camera.probe_device();
+    log::info!(
+        "Camera hot-plug watcher active (initial={})",
+        last_seen.as_deref().unwrap_or("none")
+    );
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let spawn_res = Command::new("udevadm")
+            .args(["monitor", "--udev", "--subsystem-match=video4linux"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+
+        match spawn_res {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    let mut lines = BufReader::new(stdout).lines();
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    let _ = child.kill().await;
+                                    return;
+                                }
+                            }
+                            line_res = lines.next_line() => {
+                                match line_res {
+                                    Ok(Some(line)) => {
+                                        if line.contains(" add ") || line.contains(" remove ") {
+                                            if line.contains(" add ") {
+                                                // Let udev finish creating /dev/video* and /dev/snd* permissions.
+                                                sleep(Duration::from_millis(450)).await;
+                                            }
+                                            let current = camera.probe_device();
+                                            if current != last_seen {
+                                                log::info!(
+                                                    "Webcam hot-plug state changed: {:?} -> {:?}",
+                                                    last_seen,
+                                                    current
+                                                );
+                                                last_seen = current.clone();
+                                                let _ = hotplug_tx.send(current);
+                                            }
+                                        }
+                                    }
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = child.kill().await;
+            }
+            Err(err) => {
+                log::debug!("udevadm monitor unavailable ({err}); using 2s camera poll fallback.");
+            }
+        }
+
+        // Fallback poll (or retry delay after udevadm exits)
+        tokio::select! {
+            _ = sleep(Duration::from_secs(2)) => {
+                let current = camera.probe_device();
+                if current != last_seen {
+                    log::info!(
+                        "Webcam state changed: {:?} -> {:?}",
+                        last_seen,
+                        current
+                    );
+                    last_seen = current.clone();
+                    let _ = hotplug_tx.send(current);
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn dispatch_auth_alert(
     tg_bot: Bot,
     cfg: Arc<Config>,
@@ -243,9 +336,14 @@ async fn dispatch_auth_alert(
         }
         Err(cam_err) => {
             log::warn!("Webcam capture failed ({cam_err}); sending text-only GDM alert.");
+            let reason = if cam_err == "No webcam connected." {
+                "Not connected".to_string()
+            } else {
+                cam_err
+            };
             let fallback = format!(
-                "{caption}\n\n<i>Camera unavailable: {}</i>",
-                ui::escape_html(&cam_err)
+                "{caption}\n\n<i>Camera: {}</i>",
+                ui::escape_html(&reason)
             );
             if let Err(err) = bot::send_html(&tg_bot, cfg.owner_chat_id, fallback, None).await {
                 log::error!("Failed to send fallback GDM text alert: {err}");

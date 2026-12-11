@@ -1364,11 +1364,22 @@ pub fn render_capture_menu(
         ),
         None => "Idle".to_string(),
     };
+    let webcam_hw = match &status.webcam_device {
+        Some(dev) => format!("🟢 Ready (<code>{}</code>)", escape_html(dev)),
+        None => "⚪ Not connected".to_string(),
+    };
+    let audio_hw = if status.audio_status.is_empty() {
+        "Unknown".to_string()
+    } else {
+        escape_html(&status.audio_status)
+    };
 
     format!(
         "🧰 <b>{} — Capture Toolkit</b>\n\
         <b>Updated:</b> <code>{}</code>\n\n\
         <blockquote>\
+        <b>Webcam:</b> {}\n\
+        <b>Audio:</b> {}\n\
         <b>Screen Rec:</b> {}\n\
         <b>Webcam Rec:</b> {}\n\
         <b>Mic Audio:</b> {}\n\
@@ -1376,6 +1387,8 @@ pub fn render_capture_menu(
         </blockquote>",
         escape_html(bot_name),
         escape_html(&now_str),
+        webcam_hw,
+        audio_hw,
         format_state(status.screen_elapsed_secs),
         format_state(status.webcam_elapsed_secs),
         format_state(status.mic_elapsed_secs),
@@ -1890,8 +1903,7 @@ mod tests {
             Origin::Start,
             &CaptureStatus {
                 screen_elapsed_secs: Some(12),
-                webcam_elapsed_secs: None,
-                mic_elapsed_secs: None,
+                ..Default::default()
             },
             Some(&live_status),
             false,

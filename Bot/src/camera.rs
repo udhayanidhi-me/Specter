@@ -38,12 +38,22 @@ impl CameraCapture {
         }
     }
 
-    pub fn device(&self) -> &str {
-        &self.device
-    }
-
     pub fn resolution(&self) -> &str {
         &self.resolution
+    }
+
+    /// Dynamically resolve the active V4L2 capture device node (handles hot-plug and renumbering).
+    pub fn resolve_device(&self) -> Result<String, String> {
+        discover_camera_device(
+            &self.device,
+            Path::new("/sys/class/video4linux"),
+            Path::new("/dev"),
+        )
+    }
+
+    /// Return the currently available capture device path without failing.
+    pub fn probe_device(&self) -> Option<String> {
+        self.resolve_device().ok()
     }
 
     /// Attach or clear an active live stream frame source for lock-free snapshots.
@@ -67,66 +77,19 @@ impl CameraCapture {
             return Err("Webcam is busy (video recording or another capture active)".to_string());
         };
 
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "v4l2",
-            "-input_format",
-            "mjpeg",
-            "-video_size",
-            &self.resolution,
-            "-framerate",
-            "30",
-            "-i",
-            &self.device,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-        // Allow up to 10s for UVC cold wake-up and auto-exposure settle.
-        let output = timeout(Duration::from_secs(10), cmd.output())
-            .await
-            .map_err(|_| format!("Timed out capturing from {}", self.device))?
-            .map_err(|e| format!("Failed to spawn ffmpeg for {}: {e}", self.device))?;
-
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                format!("ffmpeg exited with status {}", output.status)
-            } else {
-                err
-            });
+        let device = self.resolve_device()?;
+        match run_ffmpeg_jpeg_once(&device, Some((&self.resolution, "mjpeg"))).await {
+            Ok(jpeg) => Ok(jpeg),
+            Err(primary_err) => {
+                // If the device is still attached, retry with V4L2 auto-negotiated format/size.
+                if Path::new(&device).exists()
+                    && let Ok(jpeg) = run_ffmpeg_jpeg_once(&device, None).await
+                {
+                    return Ok(jpeg);
+                }
+                Err(primary_err)
+            }
         }
-
-        if !is_valid_jpeg(&output.stdout) {
-            return Err(format!(
-                "Captured invalid or empty JPEG ({} bytes) from {}",
-                output.stdout.len(),
-                self.device
-            ));
-        }
-
-        Ok(output.stdout)
     }
 
     async fn capture_from_live_source(&self) -> Option<Vec<u8>> {
@@ -143,6 +106,142 @@ impl CameraCapture {
             LiveFrameSource::HlsDir(dir) => extract_frame_from_hls_dir(&dir).await,
         }
     }
+}
+
+async fn run_ffmpeg_jpeg_once(
+    device: &str,
+    format_and_size: Option<(&str, &str)>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "v4l2",
+    ]);
+    if let Some((resolution, input_format)) = format_and_size {
+        cmd.args([
+            "-input_format",
+            input_format,
+            "-video_size",
+            resolution,
+            "-framerate",
+            "30",
+        ]);
+    }
+    cmd.args([
+        "-i",
+        device,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    // Allow up to 10s for UVC cold wake-up and auto-exposure settle.
+    let output = timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| format!("Timed out capturing from {device}"))?
+        .map_err(|e| format!("Failed to spawn ffmpeg for {device}: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("ffmpeg exited with status {}", output.status)
+        } else {
+            err
+        });
+    }
+
+    if !is_valid_jpeg(&output.stdout) {
+        return Err(format!(
+            "Captured invalid or empty JPEG ({} bytes) from {device}",
+            output.stdout.len()
+        ));
+    }
+
+    Ok(output.stdout)
+}
+
+/// Discover an active V4L2 capture node, skipping metadata-only nodes (`index != 0`) when possible.
+pub fn discover_camera_device(
+    preferred: &str,
+    sysfs_v4l_dir: &Path,
+    dev_dir: &Path,
+) -> Result<String, String> {
+    if !preferred.is_empty() && !preferred.eq_ignore_ascii_case("auto") {
+        let pref_path = Path::new(preferred);
+        if pref_path.exists() {
+            let name = pref_path.file_name().and_then(|n| n.to_str());
+            let is_metadata_only = name
+                .and_then(|n| fs::read_to_string(sysfs_v4l_dir.join(n).join("index")).ok())
+                .is_some_and(|idx| idx.trim() != "0");
+            if !is_metadata_only {
+                return Ok(preferred.to_string());
+            }
+        }
+    }
+
+    let mut sysfs_candidates: Vec<(bool, u32, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(sysfs_v4l_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(num_str) = name.strip_prefix("video") else {
+                continue;
+            };
+            let Ok(num) = num_str.parse::<u32>() else {
+                continue;
+            };
+            let dev_node = dev_dir.join(&name);
+            if !dev_node.exists() {
+                continue;
+            }
+            let is_primary_index = fs::read_to_string(entry.path().join("index"))
+                .map(|s| s.trim() == "0")
+                .unwrap_or(true);
+            sysfs_candidates.push((!is_primary_index, num, dev_node.to_string_lossy().into_owned()));
+        }
+    }
+    sysfs_candidates.sort();
+    if let Some((_, _, path)) = sysfs_candidates.into_iter().next() {
+        return Ok(path);
+    }
+
+    let mut dev_candidates: Vec<(u32, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dev_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some(num) = name.strip_prefix("video").and_then(|s| s.parse::<u32>().ok()) {
+                dev_candidates.push((num, entry.path().to_string_lossy().into_owned()));
+            }
+        }
+    }
+    dev_candidates.sort();
+    dev_candidates
+        .into_iter()
+        .next()
+        .map(|(_, path)| path)
+        .ok_or_else(|| "No webcam connected.".to_string())
 }
 
 async fn extract_frame_from_hls_dir(dir: &Path) -> Option<Vec<u8>> {
@@ -220,5 +319,33 @@ mod tests {
         let _lock = cam.try_lock_owned().unwrap();
         let captured = cam.capture_jpeg().await.unwrap();
         assert_eq!(captured, jpeg);
+    }
+
+    #[test]
+    fn discovers_primary_v4l2_node_and_handles_missing_and_hotplug() {
+        let tmp = std::env::temp_dir().join(format!("specter_cam_disc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sysfs = tmp.join("sys_v4l");
+        let dev = tmp.join("dev");
+        fs::create_dir_all(&sysfs).unwrap();
+        fs::create_dir_all(&dev).unwrap();
+
+        assert_eq!(
+            discover_camera_device("/dev/video0", &sysfs, &dev),
+            Err("No webcam connected.".to_string())
+        );
+
+        // Hot-plugged as video2 (capture index=0) and video3 (metadata index=1)
+        fs::create_dir_all(sysfs.join("video1")).unwrap();
+        fs::write(sysfs.join("video1/index"), "1\n").unwrap();
+        fs::write(dev.join("video1"), b"").unwrap();
+        fs::create_dir_all(sysfs.join("video2")).unwrap();
+        fs::write(sysfs.join("video2/index"), "0\n").unwrap();
+        fs::write(dev.join("video2"), b"").unwrap();
+
+        let found = discover_camera_device("/dev/video0", &sysfs, &dev).unwrap();
+        assert_eq!(found, dev.join("video2").to_string_lossy());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
